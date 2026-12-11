@@ -1,0 +1,888 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BGMI Tournament Bot — Interactive Workflow Visualizer</title>
+  <style>
+    :root {
+      --bg: #0f1219;
+      --surface: #171b26;
+      --surface-2: #1f2534;
+      --border: #2c3448;
+      --text: #e6ebf5;
+      --muted: #9aa6bf;
+      --accent: #5865f2;
+      --accent-soft: rgba(88, 101, 242, 0.16);
+      --green: #23a55a;
+      --green-soft: rgba(35, 165, 90, 0.16);
+      --amber: #f0b232;
+      --amber-soft: rgba(240, 178, 50, 0.16);
+      --red: #f23f43;
+      --red-soft: rgba(242, 63, 67, 0.16);
+      --cyan: #38bdf8;
+      --cyan-soft: rgba(56, 189, 248, 0.16);
+      --radius: 12px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: radial-gradient(circle at top right, #182038 0%, var(--bg) 45%);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    header {
+      padding: 18px 24px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(15, 18, 25, 0.9);
+      backdrop-filter: blur(8px);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .title-block h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      letter-spacing: 0.01em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .badge {
+      font-size: 0.72rem;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: #a7b1ff;
+      border: 1px solid rgba(88, 101, 242, 0.45);
+      font-weight: 600;
+    }
+    .title-block p {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 0.85rem;
+    }
+
+    .tour-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    button.ctrl {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, transform 0.1s;
+    }
+    button.ctrl:hover { border-color: var(--accent); background: #262e42; }
+    button.ctrl:active { transform: translateY(1px); }
+    button.ctrl.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.ctrl.primary:hover { background: #4752c4; }
+
+    .tabs {
+      display: flex;
+      gap: 8px;
+      padding: 12px 24px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+      overflow-x: auto;
+    }
+    .tab {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.15s;
+    }
+    .tab:hover { color: var(--text); background: var(--surface-2); }
+    .tab.active {
+      color: #fff;
+      background: var(--accent-soft);
+      border-color: rgba(88, 101, 242, 0.55);
+    }
+
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 1.65fr) minmax(320px, 0.95fr);
+      gap: 0;
+    }
+
+    @media (max-width: 980px) {
+      main { grid-template-columns: 1fr; }
+      aside { border-left: none !important; border-top: 1px solid var(--border); }
+    }
+
+    .canvas-wrap {
+      padding: 22px 24px 32px;
+      overflow-y: auto;
+    }
+
+    .view-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 12px;
+      margin-bottom: 18px;
+      flex-wrap: wrap;
+    }
+    .view-header h2 { margin: 0; font-size: 1.05rem; }
+    .view-header p { margin: 4px 0 0; color: var(--muted); font-size: 0.86rem; }
+
+    .legend {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 0.76rem;
+      color: var(--muted);
+    }
+    .legend span { display: inline-flex; align-items: center; gap: 6px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+
+    .flow-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .stage-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+      position: relative;
+    }
+
+    .arrow-sep {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--muted);
+      font-size: 0.82rem;
+      gap: 8px;
+      user-select: none;
+    }
+    .arrow-sep::before,
+    .arrow-sep::after {
+      content: "";
+      height: 1px;
+      flex: 1;
+      background: linear-gradient(90deg, transparent, var(--border), transparent);
+    }
+
+    .node {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 13px 14px;
+      cursor: pointer;
+      text-align: left;
+      transition: transform 0.12s, border-color 0.15s, box-shadow 0.15s;
+      position: relative;
+    }
+    .node:hover {
+      transform: translateY(-1px);
+      border-color: #4f5d7e;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+    }
+    .node.selected {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-soft), 0 8px 22px rgba(0, 0, 0, 0.35);
+      background: #1b2131;
+    }
+
+    .node-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .pill {
+      font-size: 0.68rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+    .pill.player { background: var(--accent-soft); color: #a7b1ff; }
+    .pill.staff { background: var(--amber-soft); color: #fcd37d; }
+    .pill.worker { background: var(--green-soft); color: #6ee7a0; }
+    .pill.http { background: var(--cyan-soft); color: #7dd3fc; }
+    .pill.db { background: var(--red-soft); color: #fca5a5; }
+
+    .step-num {
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      color: var(--muted);
+    }
+    .node h3 {
+      margin: 0 0 4px;
+      font-size: 0.94rem;
+      color: var(--text);
+    }
+    .node p {
+      margin: 0;
+      font-size: 0.8rem;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+
+    aside {
+      border-left: 1px solid var(--border);
+      background: var(--surface);
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .inspector-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+    }
+    .inspector-card h3 { margin: 0 0 6px; font-size: 1.02rem; }
+    .inspector-card p { margin: 0; color: var(--muted); font-size: 0.86rem; line-height: 1.5; }
+
+    .meta-group {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+    .meta-label {
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .chip {
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: #121620;
+      border: 1px solid var(--border);
+      color: #cbd5f5;
+    }
+    ul.rules {
+      margin: 0;
+      padding-left: 18px;
+      color: var(--text);
+      font-size: 0.83rem;
+      line-height: 1.55;
+    }
+
+    .schema-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+
+    .tour-status {
+      font-size: 0.8rem;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title-block">
+      <h1>
+        BGMI Tournament Bot — Workflow Visualizer
+        <span class="badge">src/index.js + schema.sql</span>
+      </h1>
+      <p>Click any node to inspect Discord custom IDs, validations, PostgreSQL tables, and outbox jobs.</p>
+    </div>
+    <div class="tour-controls">
+      <span class="tour-status" id="tourCounter">Step 1 / 12</span>
+      <button class="ctrl" id="prevBtn">← Prev Step</button>
+      <button class="ctrl primary" id="nextBtn">Next Step →</button>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabs"></nav>
+
+  <main>
+    <section class="canvas-wrap">
+      <div class="view-header">
+        <div>
+          <h2 id="viewTitle"></h2>
+          <p id="viewSubtitle"></p>
+        </div>
+        <div class="legend">
+          <span><i class="dot" style="background:#5865f2"></i>Player / Captain</span>
+          <span><i class="dot" style="background:#f0b232"></i>Staff</span>
+          <span><i class="dot" style="background:#23a55a"></i>Background Worker</span>
+          <span><i class="dot" style="background:#38bdf8"></i>HTTP / Webhook</span>
+          <span><i class="dot" style="background:#f23f43"></i>Database Table</span>
+        </div>
+      </div>
+      <div id="canvas"></div>
+    </section>
+
+    <aside>
+      <div class="inspector-card" id="inspector"></div>
+      <div class="inspector-card">
+        <div class="meta-label">Quick Reference</div>
+        <ul class="rules">
+          <li><strong>Bot entry:</strong> <code>npm start</code> runs <code>src/index.js</code> (Discord Gateway + Express <code>:3000</code>).</li>
+          <li><strong>Slash command:</strong> <code>/panel</code> (requires <code>ManageGuild</code>) posts Member + Staff control panels.</li>
+          <li><strong>Privacy:</strong> <code>room_password</code> is redacted in <code>audit_log</code>; lobby cards are strictly ephemeral.</li>
+        </ul>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    const VIEWS = [
+      {
+        id: 'lifecycle',
+        label: '1. End-to-End Tournament Tour',
+        title: 'End-to-End Tournament Lifecycle (12 Steps)',
+        subtitle: 'Follow a tournament from staff setup through verification, roster lock, lobbies, results, and bracket advancement.',
+        rows: [
+          {
+            label: 'Stage 0 — Setup & Verification',
+            nodes: [
+              {
+                id: 'step-1', step: '01', role: 'staff', tag: 'Staff',
+                title: 'Create Tournament',
+                summary: 'Creates ACTIVE tournament and Round 1 stage.',
+                ids: ['s:create_tournament', 'modal:create_tournament'],
+                tables: ['tournaments (INSERT)', 'stages (INSERT round 1)', 'audit_log'],
+                rules: [
+                  'Requires STAFF_ROLE_ID or ManageGuild permission.',
+                  'Reads defaults from config (TEAM_SIZE, MAX_SUBS, TEAMS_PER_MATCH, MATCHES_PER_DAY, NICKNAME_POLICY).'
+                ]
+              },
+              {
+                id: 'step-2', step: '02', role: 'player', tag: 'Player',
+                title: 'Verify BGMI ID',
+                summary: 'Player submits numeric BGMI UID and exact in-game IGN.',
+                ids: ['m:verify', 'modal:verify'],
+                tables: ['players (UPSERT status=PENDING)'],
+                rules: [
+                  'BGMI UID is unique per Discord server (UNIQUE (guild_id, bgmi_uid)).',
+                  'Notifies STAFF_CHANNEL_ID if configured.'
+                ]
+              },
+              {
+                id: 'step-3', step: '03', role: 'staff', tag: 'Staff',
+                title: 'Approve Verification',
+                summary: 'Staff approves or rejects pending players in Verification Queue.',
+                ids: ['s:verification_queue', 'staff:verify_action'],
+                tables: ['players (UPDATE VERIFIED/REJECTED)', 'outbox_jobs (ASSIGN_VERIFIED_ROLE)', 'audit_log'],
+                rules: [
+                  'Outbox immediately kicks to grant or remove VERIFIED_ROLE_ID.',
+                  'Rejected players cannot create teams or be invited.'
+                ]
+              }
+            ]
+          },
+          {
+            label: 'Stage 1 — Team Formation & Lock',
+            nodes: [
+              {
+                id: 'step-4', step: '04', role: 'player', tag: 'Captain',
+                title: 'Create Team & Invite',
+                summary: 'Verified captain creates team (name + tag) and invites verified players.',
+                ids: ['m:create_team', 'modal:create_team', 'team:invite_select:', 'invite:accept:'],
+                tables: ['teams (DRAFT)', 'team_members', 'team_invites (PENDING -> ACCEPTED)'],
+                rules: [
+                  'Enforces 1 team per player per tournament.',
+                  'Invites expire in 48h and can be accepted via DM or My Team.'
+                ]
+              },
+              {
+                id: 'step-5', step: '05', role: 'player', tag: 'Captain',
+                title: 'Finalize & Confirm Lock',
+                summary: 'Freezes roster_snapshots and locks the team for the tournament.',
+                ids: ['team:finalize:', 'team:finalize_confirm:'],
+                tables: ['teams (roster_locked=TRUE, CONFIRMED)', 'roster_snapshots (INSERT)', 'outbox_jobs'],
+                rules: [
+                  'Uses SELECT ... FOR UPDATE to block stale post-lock buttons.',
+                  'Computes [TAG] IGN or IGN format (truncated to 32 chars for Discord nicknames).'
+                ]
+              },
+              {
+                id: 'step-6', step: '06', role: 'worker', tag: 'Outbox',
+                title: 'Sync Team Role & Nicknames',
+                summary: 'Creates TEAM | <TAG> role, assigns it, and updates Discord nicknames.',
+                ids: ['ASSIGN_TEAM_ROLES_AND_NICKNAMES'],
+                tables: ['teams (role_id)', 'roster_snapshots', 'outbox_jobs (DONE)'],
+                rules: [
+                  'Bot role must sit above player roles.',
+                  'Server owner / higher-ranked members trigger a polite STAFF_CHANNEL_ID warning instead of failing.'
+                ]
+              }
+            ]
+          },
+          {
+            label: 'Stage 2 — Scheduling & Match Lobbies',
+            nodes: [
+              {
+                id: 'step-7', step: '07', role: 'staff', tag: 'Staff',
+                title: 'Generate Day Plan',
+                summary: 'Splits eligible locked teams into lobbies (FIXED or SPLIT mode).',
+                ids: ['s:generate_day_plan', 'modal:generate_plan'],
+                tables: ['matches (DRAFT)', 'match_teams (slots 1..N)', 'audit_log'],
+                rules: [
+                  'Replaces existing DRAFT matches for that stage/date; blocks if PUBLISHED matches exist for that date.',
+                  'Spaces match_number by 45 minutes starting at start_time.'
+                ]
+              },
+              {
+                id: 'step-8', step: '08', role: 'staff', tag: 'Staff',
+                title: 'Publish Schedule & Set Room',
+                summary: 'Publishes draft day matches, then attaches Room ID & Password.',
+                ids: ['s:publish_schedule', 'modal:publish_schedule', 's:lobby_credentials', 'modal:lobby_credentials:'],
+                tables: ['matches (PUBLISHED, room_id, room_password)', 'audit_log ([REDACTED])'],
+                rules: [
+                  'Requires typing PUBLISH to confirm.',
+                  'room_password is stored as [REDACTED] in audit_log before/after JSON.'
+                ]
+              },
+              {
+                id: 'step-9', step: '09', role: 'player', tag: 'Player',
+                title: 'Open Ephemeral Lobby Card',
+                summary: 'Players view private Room ID, Password, slot, and exact match name.',
+                ids: ['m:my_schedule', 'match:lobby_select', 'match:lobby:'],
+                tables: ['matches', 'match_teams', 'roster_snapshots', 'qualifications'],
+                rules: [
+                  'Eliminated teams cannot open active lobby cards.',
+                  'Reminder loop also posts T-15 and T-5 notices to STAFF_CHANNEL_ID.'
+                ]
+              }
+            ]
+          },
+          {
+            label: 'Stage 3 — Scoring & Bracket Advancement',
+            nodes: [
+              {
+                id: 'step-10', step: '10', role: 'staff', tag: 'Staff',
+                title: 'Upload & Publish Results',
+                summary: 'Staff pastes TAG,rank,kills rows as DRAFT, validates, and publishes.',
+                ids: ['s:upload_results', 'modal:upload_results:', 's:publish_results', 'staff:publish_results_select'],
+                tables: ['results (DRAFT -> PUBLISHED)', 'audit_log'],
+                rules: [
+                  'Rejects duplicate ranks, duplicate tags, unknown tags, or missing teams from that lobby.',
+                  'Computes placement_points + kills * KILL_POINTS_PER_KILL.'
+                ]
+              },
+              {
+                id: 'step-11', step: '11', role: 'player', tag: 'Player',
+                title: 'View Standings & My Results',
+                summary: 'Players check published match scores and stage leaderboard.',
+                ids: ['m:my_results', 'm:standings', 'm:brackets'],
+                tables: ['results (status=PUBLISHED)', 'qualifications'],
+                rules: [
+                  'Only PUBLISHED results appear to players.',
+                  'Tie-breakers: cumulative_points, placement_points, total_kills, best_rank, tag.'
+                ]
+              },
+              {
+                id: 'step-12', step: '12', role: 'staff', tag: 'Staff',
+                title: 'Advance Bracket',
+                summary: 'Closes current stage, advances top N to next round, syncs roles.',
+                ids: ['s:advance_bracket', 'modal:advance_bracket', 'SYNC_QUALIFICATION_ROLES'],
+                tables: ['stages (COMPLETED -> new ACTIVE)', 'qualifications', 'outbox_jobs'],
+                rules: [
+                  'Requires typing ADVANCE to confirm.',
+                  'Qualified teams get QUALIFIED_ROLE_ID; eliminated teams get ELIMINATED_ROLE_ID + BRACKET_VIEWER_ROLE_ID and lose team role.'
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'architecture',
+        label: '2. System Architecture',
+        title: 'Runtime & Container Architecture (docker-compose.yml)',
+        subtitle: 'Two persistent containers communicate over Docker Compose networking on your Windows PC.',
+        rows: [
+          {
+            label: 'External Clients',
+            nodes: [
+              {
+                id: 'arch-discord', role: 'player', tag: 'Discord',
+                title: 'Discord Server (Guild)',
+                summary: 'Sends slash command, button, select, and modal interactions over Gateway.',
+                ids: ['/panel', 'GatewayIntentBits.Guilds', 'GatewayIntentBits.GuildMembers'],
+                tables: ['Requires Server Members Intent', 'No Message Content Intent'],
+                rules: [
+                  'Bot needs Manage Roles, Manage Nicknames, Send Messages, Embed Links, Read Message History, Attach Files.',
+                  'Do NOT grant Administrator.'
+                ]
+              },
+              {
+                id: 'arch-forms', role: 'http', tag: 'Optional',
+                title: 'Google Forms (apps-script.gs)',
+                summary: 'Optional form trigger signs JSON payloads with HMAC-SHA256.',
+                ids: ['onFormSubmit', 'x-bgmi-signature'],
+                tables: ['Optional when running Discord-only locally'],
+                rules: [
+                  'Needs PUBLIC_URL (HTTPS tunnel) + FORMS_WEBHOOK_SECRET if enabled locally.',
+                  'Submissions do not prove Discord identity.'
+                ]
+              }
+            ]
+          },
+          {
+            label: 'Bot Container (node:20-alpine)',
+            nodes: [
+              {
+                id: 'arch-router', role: 'player', tag: 'Gateway',
+                title: 'Interaction Router (src/index.js)',
+                summary: 'Routes commands, buttons, string/user selects, and modals with ephemeral errors.',
+                ids: ['handleCommand', 'handleButton', 'handleStringSelect', 'handleUserSelect', 'handleModal'],
+                tables: ['All 12 PostgreSQL tables via tx()/q()'],
+                rules: [
+                  'Defers slow actions ephemerally using MessageFlags.Ephemeral.',
+                  'Logs user errors safely without leaking stack traces.'
+                ]
+              },
+              {
+                id: 'arch-http', role: 'http', tag: 'Express :3000',
+                title: 'HTTP Server (/health & /webhooks/forms)',
+                summary: 'Exposes container health check and optional HMAC-verified webhook.',
+                ids: ['GET /health', 'POST /webhooks/forms'],
+                tables: ['pending_registrations (ON CONFLICT DO NOTHING)'],
+                rules: [
+                  'Uses express.raw() + timingSafeEqual() for constant-time signature check.',
+                  'Returns { ok: true } on /health.'
+                ]
+              },
+              {
+                id: 'arch-workers', role: 'worker', tag: 'Intervals',
+                title: 'Outbox (5s) & Reminder (30s) Loops',
+                summary: 'Processes Discord role/nickname jobs and T-15/T-5 match reminders.',
+                ids: ['processOutbox()', 'sendReminders()', 'scheduleOutboxKick()'],
+                tables: ['outbox_jobs', 'match_reminders'],
+                rules: [
+                  'Recovers stuck PROCESSING jobs to PENDING on startup.',
+                  'Gracefully clears timers and closes HTTP/DB pool on SIGINT/SIGTERM.'
+                ]
+              }
+            ]
+          },
+          {
+            label: 'Database Container (postgres:16-alpine)',
+            nodes: [
+              {
+                id: 'arch-db', role: 'db', tag: 'Postgres 16',
+                title: 'bgmi Database + pgdata Volume',
+                summary: 'Stores tournaments, players, locked snapshots, schedules, results, and audit logs.',
+                ids: ['schema.sql', 'pgdata:/var/lib/postgresql/data'],
+                tables: ['12 tables with foreign keys & unique constraints'],
+                rules: [
+                  'Healthchecked with pg_isready -U bgmi -d bgmi before bot starts.',
+                  'Run npm run migrate twice to verify schema idempotency.'
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'outbox',
+        label: '3. Outbox, Reminders & Webhooks',
+        title: 'Background Workers & Webhook Pipeline',
+        subtitle: 'Reliable retry handling, deduplicated match reminders, and optional Google Forms staging.',
+        rows: [
+          {
+            label: 'Outbox Job Types (outbox_jobs)',
+            nodes: [
+              {
+                id: 'ob-1', role: 'worker', tag: 'Job 1',
+                title: 'ASSIGN_VERIFIED_ROLE',
+                summary: 'Adds or removes VERIFIED_ROLE_ID after staff verification action.',
+                ids: ['staff:verify_action'],
+                tables: ['outbox_jobs'],
+                rules: ['Skips silently if VERIFIED_ROLE_ID is not configured.']
+              },
+              {
+                id: 'ob-2', role: 'worker', tag: 'Job 2',
+                title: 'ASSIGN_TEAM_ROLES_AND_NICKNAMES',
+                summary: 'Creates TEAM | <TAG> role, assigns it, and sets member nicknames.',
+                ids: ['team:finalize_confirm:'],
+                tables: ['teams (role_id)', 'roster_snapshots', 'outbox_jobs'],
+                rules: ['Retries up to 5 attempts with backoff min(attempts*2, 30) minutes.']
+              },
+              {
+                id: 'ob-3', role: 'worker', tag: 'Job 3',
+                title: 'SYNC_QUALIFICATION_ROLES',
+                summary: 'Updates Qualified / Eliminated / Bracket Viewer roles after stage advance.',
+                ids: ['modal:advance_bracket'],
+                tables: ['qualifications', 'roster_snapshots', 'outbox_jobs'],
+                rules: ['Removes team role from eliminated teams and grants BRACKET_VIEWER_ROLE_ID.']
+              }
+            ]
+          },
+          {
+            label: 'Scheduled & External Pipelines',
+            nodes: [
+              {
+                id: 'rem-1', role: 'worker', tag: '30s Loop',
+                title: 'T-15 & T-5 Match Reminders',
+                summary: 'Polls published matches starting in <=16 minutes and notifies staff channel.',
+                ids: ['sendReminders()'],
+                tables: ['matches (PUBLISHED)', 'match_reminders (PK match_id, kind)'],
+                rules: ['ON CONFLICT DO NOTHING guarantees each T15/T5 reminder sends at most once.']
+              },
+              {
+                id: 'wh-1', role: 'http', tag: 'Webhook',
+                title: 'Google Forms HMAC Staging',
+                summary: 'Verifies signature, stores raw payload, and alerts staff Import Queue.',
+                ids: ['POST /webhooks/forms', 's:import_queue', 'staff:import_action'],
+                tables: ['pending_registrations (UNIQUE form_response_id)'],
+                rules: ['Duplicate form_response_id returns 200 { ok: true, deduplicated: true }.']
+              }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'schema',
+        label: '4. Database Schema Map',
+        title: 'PostgreSQL Schema (12 Tables in schema.sql)',
+        subtitle: 'Click any table group to inspect primary keys, unique constraints, and relationships.',
+        rows: [
+          {
+            label: 'Tournament, Players & Teams',
+            nodes: [
+              {
+                id: 'tbl-tournaments', role: 'db', tag: 'Table',
+                title: 'tournaments & stages',
+                summary: 'Active tournament configuration and sequential round stages.',
+                ids: ['tournaments.id', 'stages.id'],
+                tables: ['UNIQUE (tournament_id, round_number)'],
+                rules: ['One ACTIVE tournament per guild; stages move ACTIVE -> COMPLETED.']
+              },
+              {
+                id: 'tbl-players', role: 'db', tag: 'Table',
+                title: 'players',
+                summary: 'Guild-scoped Discord user <-> BGMI UID/IGN verification status.',
+                ids: ['PK (guild_id, discord_user_id)'],
+                tables: ['UNIQUE (guild_id, bgmi_uid)'],
+                rules: ['Statuses: PENDING, VERIFIED, REJECTED.']
+              },
+              {
+                id: 'tbl-teams', role: 'db', tag: 'Table',
+                title: 'teams, team_members, team_invites, roster_snapshots',
+                summary: 'Draft team assembly, pending invites, and immutable post-lock snapshots.',
+                ids: ['teams.id', 'team_invites.id'],
+                tables: ['UNIQUE (tournament_id, discord_user_id) on members & snapshots'],
+                rules: ['roster_snapshots freezes bgmi_uid, frozen_ign, discord_nickname, expected_match_name.']
+              }
+            ]
+          },
+          {
+            label: 'Matches, Results & Infrastructure',
+            nodes: [
+              {
+                id: 'tbl-matches', role: 'db', tag: 'Table',
+                title: 'matches & match_teams',
+                summary: 'Scheduled lobbies, slots (1..N), and room credentials.',
+                ids: ['matches.id', 'PK (match_id, team_id)'],
+                tables: ['UNIQUE (stage_id, day_date, match_number, lobby_name)', 'UNIQUE (match_id, slot)'],
+                rules: ['Statuses: DRAFT -> PUBLISHED.']
+              },
+              {
+                id: 'tbl-results', role: 'db', tag: 'Table',
+                title: 'results & qualifications',
+                summary: 'Per-match scores and stage advancement outcomes.',
+                ids: ['PK (match_id, team_id)', 'PK (stage_id, team_id)'],
+                tables: ['UNIQUE (match_id, rank)'],
+                rules: ['results move DRAFT -> PUBLISHED; qualifications track QUALIFIED vs ELIMINATED.']
+              },
+              {
+                id: 'tbl-infra', role: 'db', tag: 'Table',
+                title: 'pending_registrations, audit_log, outbox_jobs, match_reminders',
+                summary: 'Webhook inbox, staff audit trail, transactional outbox, and reminder deduplication.',
+                ids: ['outbox_jobs.id', 'audit_log.id'],
+                tables: ['UNIQUE form_response_id', 'PK (match_id, kind)'],
+                rules: ['audit_log tracks before/after JSONB with room_password redacted.']
+              }
+            ]
+          }
+        ]
+      }
+    ];
+
+    const TOUR_SEQUENCE = VIEWS[0].rows.flatMap(r => r.nodes).map(n => n.id);
+    let currentViewId = 'lifecycle';
+    let selectedNodeId = 'step-1';
+
+    const tabsEl = document.getElementById('tabs');
+    const canvasEl = document.getElementById('canvas');
+    const inspectorEl = document.getElementById('inspector');
+    const viewTitleEl = document.getElementById('viewTitle');
+    const viewSubtitleEl = document.getElementById('viewSubtitle');
+    const tourCounterEl = document.getElementById('tourCounter');
+
+    function findNode(nodeId) {
+      for (const view of VIEWS) {
+        for (const row of view.rows) {
+          for (const node of row.nodes) {
+            if (node.id === nodeId) return { view, node };
+          }
+        }
+      }
+      return null;
+    }
+
+    function renderTabs() {
+      tabsEl.innerHTML = '';
+      for (const view of VIEWS) {
+        const btn = document.createElement('button');
+        btn.className = 'tab' + (view.id === currentViewId ? ' active' : '');
+        btn.textContent = view.label;
+        btn.onclick = () => {
+          currentViewId = view.id;
+          selectedNodeId = view.rows[0].nodes[0].id;
+          render();
+        };
+        tabsEl.appendChild(btn);
+      }
+    }
+
+    function renderCanvas() {
+      const view = VIEWS.find(v => v.id === currentViewId);
+      viewTitleEl.textContent = view.title;
+      viewSubtitleEl.textContent = view.subtitle;
+      canvasEl.innerHTML = '';
+
+      const grid = document.createElement('div');
+      grid.className = 'flow-grid';
+
+      view.rows.forEach((row, idx) => {
+        if (idx > 0) {
+          const sep = document.createElement('div');
+          sep.className = 'arrow-sep';
+          sep.textContent = `↓ ${row.label}`;
+          grid.appendChild(sep);
+        } else {
+          const sep = document.createElement('div');
+          sep.className = 'arrow-sep';
+          sep.textContent = row.label;
+          grid.appendChild(sep);
+        }
+
+        const rowEl = document.createElement('div');
+        rowEl.className = 'stage-row';
+
+        row.nodes.forEach(node => {
+          const card = document.createElement('button');
+          card.type = 'button';
+          card.className = 'node' + (node.id === selectedNodeId ? ' selected' : '');
+          card.onclick = () => {
+            selectedNodeId = node.id;
+            render();
+          };
+          card.innerHTML = `
+            <div class="node-top">
+              <span class="pill ${node.role}">${node.tag}</span>
+              ${node.step ? `<span class="step-num">#${node.step}</span>` : ''}
+            </div>
+            <h3>${node.title}</h3>
+            <p>${node.summary}</p>
+          `;
+          rowEl.appendChild(card);
+        });
+
+        grid.appendChild(rowEl);
+      });
+
+      canvasEl.appendChild(grid);
+    }
+
+    function renderInspector() {
+      const found = findNode(selectedNodeId);
+      if (!found) return;
+      const { node } = found;
+
+      const tourIdx = TOUR_SEQUENCE.indexOf(node.id);
+      tourCounterEl.textContent = tourIdx >= 0
+        ? `Tour Step ${tourIdx + 1} / ${TOUR_SEQUENCE.length}`
+        : `Inspecting: ${node.tag}`;
+
+      inspectorEl.innerHTML = `
+        <div class="node-top">
+          <span class="pill ${node.role}">${node.tag}</span>
+          ${node.step ? `<span class="step-num">Step ${node.step}</span>` : ''}
+        </div>
+        <h3>${node.title}</h3>
+        <p>${node.summary}</p>
+
+        <div class="meta-group">
+          <div class="meta-label">Discord IDs / Entrypoints</div>
+          <div class="chips">${node.ids.map(x => `<span class="chip">${x}</span>`).join('')}</div>
+        </div>
+
+        <div class="meta-group">
+          <div class="meta-label">Database & Constraints</div>
+          <div class="chips">${node.tables.map(x => `<span class="chip">${x}</span>`).join('')}</div>
+        </div>
+
+        <div class="meta-group">
+          <div class="meta-label">Behavior & Guardrails</div>
+          <ul class="rules">${node.rules.map(r => `<li>${r}</li>`).join('')}</ul>
+        </div>
+      `;
+    }
+
+    function stepTour(delta) {
+      currentViewId = 'lifecycle';
+      let idx = TOUR_SEQUENCE.indexOf(selectedNodeId);
+      if (idx < 0) idx = 0;
+      else idx = (idx + delta + TOUR_SEQUENCE.length) % TOUR_SEQUENCE.length;
+      selectedNodeId = TOUR_SEQUENCE[idx];
+      render();
+    }
+
+    document.getElementById('prevBtn').onclick = () => stepTour(-1);
+    document.getElementById('nextBtn').onclick = () => stepTour(1);
+
+    function render() {
+      renderTabs();
+      renderCanvas();
+      renderInspector();
+    }
+
+    render();
+  </script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+{
+  "name": "bgmi-tournament-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "migrate": "node src/migrate.js",
+    "deploy": "node src/deploy-commands.js",
+    "setup": "npm run migrate && npm run deploy"
+  },
+  "dependencies": {
+    "discord.js": "^14.0.0",
+    "dotenv": "^16.0.0",
+    "express": "^4.18.0",
+    "luxon": "^3.0.0",
+    "pg": "^8.0.0"
+  }
+}

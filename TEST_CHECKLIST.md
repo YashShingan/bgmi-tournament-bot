@@ -1,0 +1,25 @@
+# Manual Discord & End-to-End Test Checklist
+
+Run through these checks in your test Discord server once the bot is running and `/panel` is deployed:
+
+- [ ] **Create Tournament**: Staff clicks **Create Tournament** on the staff panel and creates an active tournament + Stage 1.
+- [ ] **Verification Flow**: Two test users click **Verify BGMI ID** and submit BGMI UID + IGN.
+- [ ] **Staff Verification Approval/Rejection**: Staff opens **Verification Queue**, approves one user and rejects the other. Verify the rejected user cannot create a team.
+- [ ] **Team Creation**: Approved user clicks **Create Team**, enters team name and tag, and sees their team dashboard.
+- [ ] **Team Invitations**: Captain uses the user-select menu to invite the second verified user; target user clicks **Accept** (via DM or **My Team**).
+- [ ] **Duplicate BGMI UID Check**: A user attempts to verify with an already-registered BGMI UID and is rejected.
+- [ ] **Single Team Constraint**: A user already on a team cannot join or be invited to a second team in the same tournament.
+- [ ] **Roster Finalization & Lock**: Captain clicks **Finalize Roster**, sees the confirmation prompt, and clicks **Confirm Lock**.
+- [ ] **Server-Side Lock Enforcement**: Clicking old **Add/Remove/Finalize** buttons on an earlier ephemeral message is rejected server-side after lock.
+- [ ] **Role & Nickname Sync**: Outbox creates `TEAM | <TAG>`, assigns it to roster members, and updates nicknames according to `NICKNAME_POLICY` (or posts a clear role-hierarchy warning in `STAFF_CHANNEL_ID` for server owner / higher-ranked members).
+- [ ] **Generate Day Plan (SPLIT Mode)**: With at least 40 dummy locked teams, staff generates a day plan in `SPLIT` mode and verifies lobbies are created in groups of 20.
+- [ ] **Publish Schedule**: Staff clicks **Publish Schedule**, enters the date and `PUBLISH`, and confirms draft matches become `PUBLISHED`.
+- [ ] **Room Credentials**: Staff clicks **Lobby Credentials**, picks a published match, and enters Room ID + Password (verify password is redacted in **Audit Log**).
+- [ ] **Ephemeral Lobby Card**: Player clicks **My Schedule**, selects the match, and sees an ephemeral Lobby Card with Room ID, Password, Discord nickname, exact expected match name, and BGMI UID.
+- [ ] **Upload Results**: Staff clicks **Upload Results**, picks a match, and pastes `TAG,rank,kills` rows for all teams in that match.
+- [ ] **Result Validation**: Submitting a duplicate rank, unknown tag, or missing team is rejected with a clear error.
+- [ ] **Publish Results**: Staff clicks **Publish Results** and publishes the draft result set.
+- [ ] **Results & Standings Visibility**: Players click **My Results** and **Standings** and see only published values (no draft results).
+- [ ] **Advance Bracket**: Staff clicks **Advance Bracket**, enters top N and next stage name, types `ADVANCE`, and confirms `QUALIFIED` / `ELIMINATED` rows are created and roles are synced.
+- [ ] **Eliminated Account Permissions**: Eliminated test account can view **Brackets** but cannot open active lobby cards.
+- [ ] **Webhook Idempotency**: Sending a duplicate Google Forms `responseId` to `POST /webhooks/forms` returns `200` and does not create a second `pending_registrations` row.

@@ -1,0 +1,24 @@
+# Dependencies & logs
+node_modules/
+*.log
+npm-debug.log*
+
+# Environment & secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# Database dumps & local Docker/Postgres data
+backup*.sql
+*.dump
+pgdata/
+
+# Local diagnostic/status reports
+RUN_REPORT.md
+SETUP_BLOCKED.md
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
