@@ -31,6 +31,10 @@ const commands = [
     .setName('guide')
     .setDescription('Open the interactive step-by-step Staff How-To Guide')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName('status')
+    .setDescription('Check your BGMI verification, team roster, and next match check-in status')
     .toJSON()
 ];
 

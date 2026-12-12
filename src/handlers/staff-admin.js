@@ -10,6 +10,7 @@ import { DateTime } from 'luxon';
 
 import { one, q, tx, audit, enqueue } from '../db.js';
 import { getGuildSettings, upsertGuildSettings } from '../settings.js';
+import { notifyBroadcastUpdate } from '../web/broadcast.js';
 import {
   activeStage,
   btn,
@@ -233,6 +234,9 @@ async function buildAdminTeamPayload(teamId) {
     actionButtons.push(btn(`admin:team_unlock:${team.id}`, 'Unlock Roster', ButtonStyle.Primary));
   } else if (members.length) {
     actionButtons.push(btn(`admin:team_remove_prompt:${team.id}`, 'Remove Member'));
+  }
+  if (members.length > 1) {
+    actionButtons.push(btn(`admin:team_transfer_prompt:${team.id}`, 'Transfer Captain', ButtonStyle.Secondary));
   }
   actionButtons.push(btn(`admin:team_disband_prompt:${team.id}`, 'Disband Team', ButtonStyle.Danger));
   actionButtons.push(btn('s:manage_teams', '← All Teams'));
@@ -561,6 +565,7 @@ export async function handleStaffAdminButton(interaction, client) {
     'admin:matches_page:',
     'admin:team_unlock:',
     'admin:team_remove_prompt:',
+    'admin:team_transfer_prompt:',
     'admin:team_disband_prompt:',
     'admin:team_disband_confirm:',
     'admin:match_ping_unchecked:',
@@ -591,6 +596,7 @@ export async function handleStaffAdminButton(interaction, client) {
     'admin:matches_page:',
     'admin:team_unlock:',
     'admin:team_remove_prompt:',
+    'admin:team_transfer_prompt:',
     'admin:team_disband_prompt:',
     'admin:team_disband_confirm:',
     'admin:match_swap:',
@@ -777,8 +783,10 @@ export async function handleStaffAdminButton(interaction, client) {
           [
             `Add these URLs as **Browser Sources** in OBS Studio (e.g. \`1920x1080\`):`,
             `• **Live Standings Overlay (Transparent):** \`${base}/overlay?mode=leaderboard&limit=16\``,
+            `• **OBS Top 3 Podium Overlay (Transparent):** \`${base}/overlay?mode=podium\``,
             `• **Bottom Ticker Overlay (Transparent):** \`${base}/overlay?mode=ticker\``,
             `• **Lobby Slot & Check-In Overlay:** \`${base}/overlay?mode=lobby&match=1\``,
+            `• **Multi-Lobby Filter:** append \`&lobby=B\` or \`&stageId=...\` to any overlay URL`,
             `• **Full Public Spectator Portal:** \`${base}/standings\``,
             `• **Sanitized Live JSON API:** \`${base}/api/live\``,
             settings.streamUrl ? `\nConfigured Watch Link: ${settings.streamUrl}` : ''
@@ -909,6 +917,48 @@ export async function handleStaffAdminButton(interaction, client) {
               }))
             )
         )
+      ]
+    });
+    return true;
+  }
+
+  if (id.startsWith('admin:team_transfer_prompt:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const teamId = id.slice('admin:team_transfer_prompt:'.length);
+    const team = await one('SELECT * FROM teams WHERE id = $1', [teamId]);
+    if (!team) throw userError('Team not found.');
+
+    const candidates = await q(
+      `SELECT tm.discord_user_id, tm.role, p.ign
+       FROM team_members tm
+       LEFT JOIN players p ON p.guild_id = $2 AND p.discord_user_id = tm.discord_user_id
+       WHERE tm.team_id = $1 AND tm.discord_user_id <> $3
+       ORDER BY tm.joined_at`,
+      [teamId, team.guild_id, team.captain_discord_id]
+    );
+    if (!candidates.length) {
+      throw userError('No other roster member available to promote as captain.');
+    }
+
+    await replyEphemeral(interaction, {
+      content: `Select the **new Captain** for **[${team.tag}] ${team.name}** (current captain becomes PLAYER):`,
+      embeds: [],
+      components: [
+        row(
+          new StringSelectMenuBuilder()
+            .setCustomId(`admin:team_transfer_select:${teamId}`)
+            .setPlaceholder('Choose new captain')
+            .setMinValues(1)
+            .setMaxValues(1)
+            .addOptions(
+              candidates.map(m => ({
+                label: truncate(m.ign ? `${m.ign} (${m.role})` : `User ${m.discord_user_id}`, 100),
+                value: m.discord_user_id,
+                description: `Discord ID ${m.discord_user_id}`
+              }))
+            )
+        ),
+        row(btn('s:manage_teams', '← All Teams'))
       ]
     });
     return true;
@@ -1208,6 +1258,7 @@ export async function handleStaffAdminSelect(interaction, client) {
     'settings:role:',
     'admin:team_select',
     'admin:team_remove_select:',
+    'admin:team_transfer_select:',
     'admin:match_select',
     'admin:swap_remove_select:',
     'admin:swap_add_select:'
@@ -1295,6 +1346,67 @@ export async function handleStaffAdminSelect(interaction, client) {
       );
     });
 
+    await replyEphemeral(interaction, await buildAdminTeamPayload(teamId));
+    return true;
+  }
+
+  if (id.startsWith('admin:team_transfer_select:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const teamId = id.slice('admin:team_transfer_select:'.length);
+    const newCaptainId = interaction.values[0];
+
+    await tx(async c => {
+      const teamRes = await c.query('SELECT * FROM teams WHERE id = $1 FOR UPDATE', [teamId]);
+      const team = teamRes.rows[0];
+      if (!team) throw userError('Team not found.');
+      if (team.captain_discord_id === newCaptainId) {
+        throw userError('That player is already the captain.');
+      }
+
+      const memberCheck = await c.query(
+        'SELECT * FROM team_members WHERE team_id = $1 AND discord_user_id = $2',
+        [teamId, newCaptainId]
+      );
+      if (!memberCheck.rows.length) {
+        throw userError('Selected player is no longer on this team.');
+      }
+
+      const previousCaptainId = team.captain_discord_id;
+
+      await c.query(
+        'UPDATE teams SET captain_discord_id = $2 WHERE id = $1',
+        [teamId, newCaptainId]
+      );
+      await c.query(
+        `UPDATE team_members
+         SET role = CASE WHEN discord_user_id = $2 THEN 'CAPTAIN' ELSE 'PLAYER' END
+         WHERE team_id = $1 AND discord_user_id IN ($2, $3)`,
+        [teamId, newCaptainId, previousCaptainId]
+      );
+      if (team.roster_locked) {
+        await c.query(
+          `UPDATE roster_snapshots
+           SET role = CASE WHEN discord_user_id = $2 THEN 'CAPTAIN' ELSE 'PLAYER' END
+           WHERE team_id = $1 AND discord_user_id IN ($2, $3)`,
+          [teamId, newCaptainId, previousCaptainId]
+        );
+      }
+
+      await audit(
+        {
+          guildId: interaction.guildId,
+          actorId: interaction.user.id,
+          action: 'ADMIN_CAPTAIN_TRANSFERRED',
+          entityType: 'team',
+          entityId: teamId,
+          before: { captainDiscordId: previousCaptainId },
+          after: { captainDiscordId: newCaptainId }
+        },
+        c
+      );
+    });
+
+    await refreshPanels(client, interaction.guildId);
     await replyEphemeral(interaction, await buildAdminTeamPayload(teamId));
     return true;
   }
@@ -1410,6 +1522,7 @@ export async function handleStaffAdminSelect(interaction, client) {
       );
     });
 
+    notifyBroadcastUpdate(interaction.guildId);
     await replyEphemeral(interaction, await buildAdminMatchPayload(matchId, settings.timezone));
     return true;
   }
@@ -1505,6 +1618,7 @@ export async function handleStaffAdminModal(interaction, client) {
       throw userError('Stream URL must start with http:// or https:// (or leave blank to clear).');
     }
     await upsertGuildSettings(interaction.guildId, { streamUrl: raw || null }, interaction.user.id);
+    notifyBroadcastUpdate(interaction.guildId);
     await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
     return true;
   }
@@ -1572,6 +1686,7 @@ export async function handleStaffAdminModal(interaction, client) {
       }
     }
     await refreshPanels(client, interaction.guildId);
+    notifyBroadcastUpdate(interaction.guildId);
 
     const championText = finished.finalStandings[0]
       ? `Champion: **[${finished.finalStandings[0].tag}] ${finished.finalStandings[0].name}** (${finished.finalStandings[0].cumulative_points} pts)`
@@ -1765,6 +1880,7 @@ export async function handleStaffAdminModal(interaction, client) {
       await postPublicBoard(client, interaction.guildId, 'standings', amended.match.stage_id).catch(() => {});
     }
     await refreshPanels(client, interaction.guildId);
+    notifyBroadcastUpdate(interaction.guildId);
 
     const lines = amended.rows.map(r =>
       `#${r.rank} [${r.tag}] — ${r.kills} kills (${r.placementPoints} + ${r.killPoints} = **${r.totalPoints} pts**)`

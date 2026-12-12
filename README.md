@@ -8,7 +8,7 @@ Players verify their BGMI UID/IGN, form and lock rosters, view schedules and pri
 
 ## Key Features
 
-- **Live Stream & OBS Broadcast Overlays:** Built-in transparent OBS Browser Source overlays (`GET /overlay?mode=leaderboard|ticker|lobby`), live public spectator portal (`GET /standings`), sanitized `GET /api/live` JSON feed, and configurable **Watch Live Stream** buttons on Discord public boards.
+- **Live Stream & OBS Broadcast Overlays:** Built-in transparent OBS Browser Source overlays (`GET /overlay?mode=leaderboard|podium|ticker|lobby`, supporting `&lobby=` and `&stageId=`), live public spectator portal (`GET /standings` with stage switcher tabs), real-time SSE push updates (`GET /api/stream`), sanitized `GET /api/live` JSON feed, and configurable **Watch Live Stream** buttons on Discord public boards.
 - **WWCD (`🍗`) & Tie-Breaker Leaderboards:** Standings track Matches Played, WWCD (`rank = 1`), Placement Points, Kill Points, and official BGMI tie-breakers.
 - **Player Reminders, Auto Lobby Threads & No-Show Swap:** T-15 and T-5 alerts ping assigned `TEAM | <TAG>` roles; optional auto-created Discord lobby threads (`auto_threads`); **Ping Unchecked** and 2-step **Swap Team** for no-shows.
 - **Security & Two-Person Result Review:** `room_password` is encrypted at rest with AES-256-GCM; optional **2-Person Review** blocks self-publishing scores; optional scoreboard screenshot proof URL on uploads; 1-click **Auto-Stage Team** from Google Forms `Import Queue`.
@@ -123,6 +123,8 @@ docker compose logs -f bot
 ### Testing Solo with Demo Teams & Unit Tests
 ```powershell
 npm test
+docker compose exec bot npm run backup                            # Exports all 16 tables to gitignored backups/
+docker compose exec bot npm run restore -- backups/<file>.json --yes  # Restores a JSON snapshot atomically
 docker compose exec bot npm run seed:demo   # Seeds 40 locked [DM01]..[DM40] teams into active tournament
 docker compose exec bot npm run seed:clean  # Removes all demo teams when finished
 ```
@@ -170,14 +172,15 @@ Because `src/index.js` maintains a persistent **Discord Gateway WebSocket** conn
 │   ├── settings.js            # Per-guild live settings merged over .env defaults
 │   ├── shared.js              # Shared helpers, DB lookups, permissions & CSV scoring
 │   ├── migrate.js             # Executes schema.sql against PostgreSQL
-│   ├── deploy-commands.js     # Registers /panel and /guide guild slash commands
+│   ├── deploy-commands.js     # Registers /panel, /guide, and /status guild slash commands
 │   ├── backup.js              # Exports all PostgreSQL tables to gitignored backups/
+│   ├── restore.js             # Restores a JSON snapshot into PostgreSQL atomically (--yes)
 │   ├── seed-demo.js           # Optional CLI helper to seed/clean [DMxx] test teams
 │   ├── ui/
 │   │   ├── panels.js          # Components v2 Member/Staff panels, live refresh & guides
 │   │   └── brackets.js        # Stage/lobby brackets viewer, CSV exports & public boards
 │   ├── web/
-│   │   └── broadcast.js       # OBS overlays (/overlay), spectator portal (/standings) & /api/live
+│   │   └── broadcast.js       # OBS overlays (/overlay), spectator portal (/standings), SSE (/api/stream) & /api/live
 │   └── handlers/
 │       └── staff-admin.js     # Bot Settings, Team Manager, Match/Result Overrides & Public Post
 ├── tests/

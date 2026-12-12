@@ -19,7 +19,7 @@ import { config, assertConfig } from './config.js';
 import { pool, q, one, tx, audit, enqueue, shortId } from './db.js';
 import { encryptSecret, decryptSecret } from './crypto.js';
 import { getGuildSettings, upsertGuildSettings } from './settings.js';
-import { registerBroadcastRoutes } from './web/broadcast.js';
+import { notifyBroadcastUpdate, registerBroadcastRoutes } from './web/broadcast.js';
 import {
   userError,
   truncate,
@@ -132,7 +132,12 @@ async function buildTeamDashboard(teamId, actorId, allowManage = false) {
       )
     );
   } else {
-    components.push(row(btn(`team:refresh:${teamId}`, 'Refresh')));
+    const isMember = members.some(m => m.discord_user_id === actorId);
+    const rowButtons = [btn(`team:refresh:${teamId}`, 'Refresh')];
+    if (!team.roster_locked && actorId !== team.captain_discord_id && isMember) {
+      rowButtons.push(btn(`team:leave:${teamId}`, 'Leave Team', ButtonStyle.Danger));
+    }
+    components.push(row(...rowButtons));
   }
 
   return { embeds: [panel], components };
@@ -777,6 +782,136 @@ async function handleCommand(interaction) {
     return replyEphemeral(interaction, buildStaffGuidePayload(1));
   }
 
+  if (interaction.commandName === 'status') {
+    await deferEphemeral(interaction);
+    const settings = await getGuildSettings(interaction.guildId);
+    const player = await getPlayer(interaction.guildId, interaction.user.id);
+    const tournament = await one(
+      `SELECT * FROM tournaments
+       WHERE guild_id = $1 AND status = 'ACTIVE'
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [interaction.guildId]
+    );
+
+    const statusEmbed = embed(
+      'My Tournament Status',
+      tournament
+        ? `Active Event: **${tournament.name}**`
+        : 'No active tournament right now.'
+    ).addFields({
+      name: 'BGMI Verification',
+      value: player
+        ? `**${player.verification_status}** (\`${player.bgmi_uid}\` / \`${player.ign}\`)`
+        : '**NOT SUBMITTED** — click **Verify BGMI ID** on the Member Panel.'
+    });
+
+    const actionButtons = [];
+
+    if (tournament) {
+      const stage = await one(
+        `SELECT * FROM stages
+         WHERE tournament_id = $1 AND status = 'ACTIVE'
+         ORDER BY round_number DESC
+         LIMIT 1`,
+        [tournament.id]
+      );
+      const team = await getTeamForUser(tournament.id, interaction.user.id);
+
+      if (team) {
+        const countRow = await one(
+          'SELECT COUNT(*)::int AS cnt FROM team_members WHERE team_id = $1',
+          [team.id]
+        );
+        const qualRow = await one(
+          `SELECT status FROM qualifications
+           WHERE tournament_id = $1 AND team_id = $2
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [tournament.id, team.id]
+        );
+        const qualNote = qualRow ? ` • Bracket: **${qualRow.status}**` : '';
+        statusEmbed.addFields({
+          name: 'Team Roster',
+          value: `**${team.name} [${team.tag}]** (${countRow?.cnt || 0} member(s)) • ${team.roster_locked ? '🔒 LOCKED' : '📝 DRAFT'}${qualNote}`
+        });
+
+        actionButtons.push(btn('m:my_team', 'My Team', ButtonStyle.Secondary));
+
+        if (stage && qualRow?.status !== 'ELIMINATED') {
+          const nextMatch = await one(
+            `SELECT m.*, mt.slot, mt.check_in_status
+             FROM match_teams mt
+             JOIN matches m ON m.id = mt.match_id
+             WHERE mt.team_id = $1
+               AND m.stage_id = $2
+               AND m.status = 'PUBLISHED'
+               AND NOT EXISTS (
+                 SELECT 1 FROM results r WHERE r.match_id = m.id AND r.status = 'PUBLISHED'
+               )
+             ORDER BY m.scheduled_at ASC
+             LIMIT 1`,
+            [team.id, stage.id]
+          );
+
+          if (nextMatch) {
+            const checkedIn = nextMatch.check_in_status === 'CHECKED_IN';
+            statusEmbed.addFields({
+              name: `Next Match — ${stage.name}`,
+              value: `M${nextMatch.match_number} • Lobby **${nextMatch.lobby_name}** (Slot #${nextMatch.slot})\nWhen: ${formatWhen(nextMatch.scheduled_at, settings.timezone)}\nCheck-In: ${checkedIn ? '✅ **CHECKED IN**' : '⏳ **PENDING**'}`
+            });
+            actionButtons.push(btn(`match:lobby:${nextMatch.id}`, 'Open Lobby Card', ButtonStyle.Primary));
+            if (!checkedIn) {
+              actionButtons.push(btn(`match:checkin:${nextMatch.id}`, 'Check In Ready', ButtonStyle.Success));
+            }
+          } else {
+            statusEmbed.addFields({
+              name: `Schedule — ${stage.name}`,
+              value: 'No upcoming unpublished match assigned yet.'
+            });
+          }
+        }
+      } else {
+        const inviteRow = await one(
+          `SELECT COUNT(*)::int AS cnt
+           FROM team_invites i
+           JOIN teams t ON t.id = i.team_id
+           WHERE i.tournament_id = $1
+             AND i.discord_user_id = $2
+             AND i.status = 'PENDING'
+             AND i.expires_at > now()
+             AND t.roster_locked = FALSE`,
+          [tournament.id, interaction.user.id]
+        );
+        const pendingInv = inviteRow?.cnt || 0;
+        statusEmbed.addFields({
+          name: 'Team Roster',
+          value: pendingInv
+            ? `Not on a team yet — you have **${pendingInv}** pending invite(s)!`
+            : 'Not on a team yet.'
+        });
+        if (!player) {
+          actionButtons.push(btn('m:verify', 'Verify BGMI ID', ButtonStyle.Primary));
+        }
+        actionButtons.push(btn('m:my_team', pendingInv ? 'View Invites' : 'My Team', ButtonStyle.Secondary));
+      }
+
+      actionButtons.push(btn('m:standings', 'Standings', ButtonStyle.Secondary));
+    }
+
+    if (settings.streamUrl) {
+      statusEmbed.addFields({
+        name: 'Live Stream',
+        value: `[Watch Broadcast](${settings.streamUrl})`
+      });
+    }
+
+    return replyEphemeral(interaction, {
+      embeds: [statusEmbed],
+      components: actionButtons.length ? [row(...actionButtons.slice(0, 5))] : []
+    });
+  }
+
   if (interaction.commandName === 'panel') {
     if (!await requireAdmin(interaction)) return;
     await deferEphemeral(interaction);
@@ -997,7 +1132,8 @@ async function handleButton(interaction) {
     'staff:lobby_page:',
     'staff:result_page:',
     'staff:pub_result_page:',
-    'match:checkin:'
+    'match:checkin:',
+    'team:leave:'
   ];
   if (inPlacePlayerStaffButtons.some(p => id.startsWith(p))) {
     await deferInPlace(interaction);
@@ -1546,6 +1682,7 @@ async function handleButton(interaction) {
 
     scheduleOutboxKick();
     await refreshPanels(client, interaction.guildId);
+    notifyBroadcastUpdate(interaction.guildId);
 
     const dashboard = await buildTeamDashboard(
       teamId,
@@ -1702,6 +1839,53 @@ async function handleButton(interaction) {
     });
   }
 
+  if (id.startsWith('team:leave:')) {
+    const teamId = id.slice('team:leave:'.length);
+
+    const leftTeam = await tx(async c => {
+      const teamRes = await c.query('SELECT * FROM teams WHERE id = $1 FOR UPDATE', [teamId]);
+      const team = teamRes.rows[0];
+      if (!team) throw userError('That team no longer exists.');
+      if (team.roster_locked) {
+        throw userError('This roster is locked. Ask an Admin to unlock the roster before leaving.');
+      }
+      if (team.captain_discord_id === interaction.user.id) {
+        throw userError('Team captains cannot leave directly. Ask an Admin to transfer captaincy or disband the team.');
+      }
+
+      const removed = await c.query(
+        `DELETE FROM team_members
+         WHERE team_id = $1 AND discord_user_id = $2
+         RETURNING *`,
+        [teamId, interaction.user.id]
+      );
+      if (!removed.rows.length) {
+        throw userError('You are no longer on this team.');
+      }
+
+      await audit(
+        {
+          guildId: team.guild_id,
+          actorId: interaction.user.id,
+          action: 'TEAM_MEMBER_LEFT',
+          entityType: 'team',
+          entityId: team.id,
+          before: { role: removed.rows[0].role }
+        },
+        c
+      );
+
+      return team;
+    });
+
+    await refreshPanels(client, interaction.guildId);
+    return replyEphemeral(interaction, {
+      content: `✅ You left **${leftTeam.name} [${leftTeam.tag}]**. You can now join or create another team.`,
+      embeds: [],
+      components: []
+    });
+  }
+
   if (id.startsWith('match:lobby:')) {
     const matchId = id.slice('match:lobby:'.length);
     return replyEphemeral(interaction, await lobbyCardPayload(matchId, interaction.user.id));
@@ -1761,6 +1945,7 @@ async function handleButton(interaction) {
       );
     });
 
+    notifyBroadcastUpdate(interaction.guildId);
     return replyEphemeral(interaction, await lobbyCardPayload(matchId, interaction.user.id));
   }
 
@@ -1823,11 +2008,34 @@ async function handleStringSelect(interaction) {
       throw userError('Results for this match are already published and cannot be overwritten.');
     }
 
+    const draftRows = await q(
+      `SELECT r.rank, r.kills, t.tag
+       FROM results r
+       JOIN teams t ON t.id = r.team_id
+       WHERE r.match_id = $1 AND r.status = 'DRAFT'
+       ORDER BY r.rank`,
+      [match.id]
+    );
+    const assignedRows = draftRows.length
+      ? []
+      : await q(
+          `SELECT mt.slot, t.tag
+           FROM match_teams mt
+           JOIN teams t ON t.id = mt.team_id
+           WHERE mt.match_id = $1
+           ORDER BY mt.slot`,
+          [match.id]
+        );
+    const prefillCsv = draftRows.length
+      ? draftRows.map(r => `${r.tag},${r.rank},${r.kills}`).join('\n')
+      : assignedRows.map(t => `${t.tag},,`).join('\n');
+
     const modal = makeModal(
       `modal:upload_results:${match.id}`,
       truncate(`Results — M${match.match_number} ${match.lobby_name}`, 45),
       [
         row(text('csv', 'CSV rows: TAG,rank,kills', TextInputStyle.Paragraph, {
+          ...(prefillCsv ? { value: truncate(prefillCsv, 4000) } : {}),
           placeholder: 'ABCD,1,8\nWXYZ,2,5',
           maxLength: 4000
         })),
@@ -1916,6 +2124,7 @@ async function handleStringSelect(interaction) {
 
     scheduleOutboxKick();
     await refreshPanels(client, interaction.guildId);
+    notifyBroadcastUpdate(interaction.guildId);
 
     return replyEphemeral(interaction, {
       content: `${approved ? '✅ Approved' : '❌ Rejected'} <@${targetUserId}> (\`${updated.bgmi_uid}\` / \`${updated.ign}\`).`
@@ -2186,6 +2395,7 @@ async function handleStringSelect(interaction) {
       await postPublicBoard(client, interaction.guildId, 'standings', published.match.stage_id).catch(() => {});
     }
     await refreshPanels(client, interaction.guildId);
+    notifyBroadcastUpdate(interaction.guildId);
 
     const lines = published.rows.map(r =>
       `**#${r.rank}** [${r.tag}] ${r.name} — ${r.kills} kills • ${r.total_points} pts`
@@ -2910,6 +3120,7 @@ async function handleModal(interaction) {
       await postPublicBoard(client, interaction.guildId, 'schedule', normalizedDayDate).catch(() => {});
     }
     await refreshPanels(client, interaction.guildId);
+    notifyBroadcastUpdate(interaction.guildId);
 
     const lines = publishedMatches.slice(0, 15).map(m =>
       `• M${m.match_number} Lobby ${m.lobby_name} — ${formatWhen(m.scheduled_at, settings.timezone)}`
@@ -3075,6 +3286,7 @@ async function handleModal(interaction) {
       await postPublicBoard(client, interaction.guildId, 'brackets', summary.previousStageId).catch(() => {});
     }
     await refreshPanels(client, interaction.guildId);
+    notifyBroadcastUpdate(interaction.guildId);
 
     return replyEphemeral(interaction, {
       embeds: [

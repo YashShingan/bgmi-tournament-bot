@@ -14,6 +14,14 @@ import {
 import { encryptSecret, decryptSecret } from '../src/crypto.js';
 import { buildPlayerGuidePayload, buildStaffGuidePayload } from '../src/ui/panels.js';
 import { buildPublicChampionBoard } from '../src/ui/brackets.js';
+import { notifyBroadcastUpdate } from '../src/web/broadcast.js';
+import {
+  RESTORE_TABLES,
+  buildInsertQuery,
+  parseRestoreArgs,
+  sanitizeIdentifier,
+  serializeRestoreValue
+} from '../src/restore.js';
 
 test('formatNames applies TAG_IGN (32-char Discord cap) and IGN policies', () => {
   const tagIgn = formatNames('NXG', 'VeryLongPlayerInGameName1234567890', 'TAG_IGN');
@@ -115,4 +123,36 @@ test('encryptSecret and decryptSecret protect room passwords with AES-256-GCM an
   assert.equal(decryptSecret(encrypted, key), 'RoomPass#123');
   assert.equal(decryptSecret(encrypted, 'wrong-key'), '');
   assert.equal(decryptSecret('legacy-plain', key), 'legacy-plain');
+});
+
+test('restore helpers validate identifiers, serialize JSONB arrays, and parse CLI args', () => {
+  assert.equal(RESTORE_TABLES.length, 16);
+  assert.equal(RESTORE_TABLES.indexOf('tournaments') < RESTORE_TABLES.indexOf('teams'), true);
+  assert.equal(RESTORE_TABLES.indexOf('matches') < RESTORE_TABLES.indexOf('results'), true);
+
+  assert.equal(sanitizeIdentifier('guild_settings'), '"guild_settings"');
+  assert.throws(() => sanitizeIdentifier('bad;table'), /Unsafe SQL identifier/);
+
+  const sql = buildInsertQuery('teams', ['id', 'tag']);
+  assert.equal(sql, 'INSERT INTO "teams" ("id", "tag") VALUES ($1, $2)');
+  assert.throws(() => buildInsertQuery('unknown_table', ['id']), /Unsupported restore table/);
+
+  assert.equal(
+    serializeRestoreValue('guild_settings', 'placement_points', [10, 6, 5]),
+    '[10,6,5]'
+  );
+  assert.equal(serializeRestoreValue('teams', 'tag', 'NXG'), 'NXG');
+
+  assert.deepEqual(parseRestoreArgs(['node', 'restore.js', 'backups/b.json']), {
+    filePath: 'backups/b.json',
+    confirmed: false
+  });
+  assert.deepEqual(parseRestoreArgs(['node', 'restore.js', 'backups/b.json', '--yes']), {
+    filePath: 'backups/b.json',
+    confirmed: true
+  });
+});
+
+test('notifyBroadcastUpdate emits live update signals without throwing', () => {
+  assert.doesNotThrow(() => notifyBroadcastUpdate('123456'));
 });
