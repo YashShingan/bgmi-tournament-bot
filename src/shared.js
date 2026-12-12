@@ -306,8 +306,11 @@ export async function standingsRows(stageId, tournamentId, clientOrPool = pool, 
        t.id,
        t.tag,
        t.name,
+       COUNT(r.match_id)::int AS matches_played,
+       COUNT(*) FILTER (WHERE r.rank = 1)::int AS wwcd,
        COALESCE(SUM(r.total_points), 0)::int AS cumulative_points,
        COALESCE(SUM(r.placement_points), 0)::int AS placement_points,
+       COALESCE(SUM(r.kill_points), 0)::int AS kill_points,
        COALESCE(SUM(r.kills), 0)::int AS total_kills,
        MIN(r.rank) AS best_rank
      FROM teams t
@@ -335,6 +338,7 @@ export async function standingsRows(stageId, tournamentId, clientOrPool = pool, 
      GROUP BY t.id, t.tag, t.name
      ORDER BY
        cumulative_points DESC,
+       wwcd DESC,
        placement_points DESC,
        total_kills DESC,
        best_rank ASC NULLS LAST,

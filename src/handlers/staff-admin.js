@@ -67,11 +67,13 @@ async function buildSettingsPayload(guildId) {
     0xf0b232
   ).addFields(
     {
-      name: 'Channels & Auto-Post',
+      name: 'Channels, Stream & Automation',
       value: [
         `Staff Channel: ${channelLabel(s.staffChannelId)}`,
         `Public Announcements: ${channelLabel(s.publicChannelId)}`,
-        `Auto-Post Schedule/Standings/Brackets: **${s.autoAnnounce ? 'ON' : 'OFF'}**`
+        `Live Stream URL: ${s.streamUrl || '_Not set_'}`,
+        `Auto-Post Boards: **${s.autoAnnounce ? 'ON' : 'OFF'}** • Auto Lobby Threads: **${s.autoThreads ? 'ON' : 'OFF'}**`,
+        `2-Person Score Approval: **${s.requireTwoPersonApproval ? 'ON' : 'OFF'}**`
       ].join('\n'),
       inline: false
     },
@@ -126,8 +128,14 @@ async function buildSettingsPayload(guildId) {
       row(
         btn('settings:roles_page:1', 'Configure Roles', ButtonStyle.Primary),
         btn('settings:rules_modal', 'Edit Rules & Defaults'),
-        btn('settings:scoring_modal', 'Edit Scoring'),
-        btn('settings:toggle_auto', s.autoAnnounce ? 'Auto-Post: ON' : 'Auto-Post: OFF', s.autoAnnounce ? ButtonStyle.Success : ButtonStyle.Secondary)
+        btn('settings:scoring_modal', 'Edit Scoring & Maps'),
+        btn('settings:stream_modal', 'Set Stream URL')
+      ),
+      row(
+        btn('settings:toggle_auto', s.autoAnnounce ? 'Auto-Post: ON' : 'Auto-Post: OFF', s.autoAnnounce ? ButtonStyle.Success : ButtonStyle.Secondary),
+        btn('settings:toggle_threads', s.autoThreads ? 'Auto-Threads: ON' : 'Auto-Threads: OFF', s.autoThreads ? ButtonStyle.Success : ButtonStyle.Secondary),
+        btn('settings:toggle_two_person', s.requireTwoPersonApproval ? '2-Person Review: ON' : '2-Person Review: OFF', s.requireTwoPersonApproval ? ButtonStyle.Success : ButtonStyle.Secondary),
+        btn('settings:obs_info', 'OBS / Stream Links')
       )
     ]
   };
@@ -276,9 +284,11 @@ async function buildAdminMatchPayload(matchId, timezone) {
     embeds: [info],
     components: [
       row(
-        btn(`admin:match_reschedule:${match.id}`, 'Reschedule Time', ButtonStyle.Primary),
-        btn(`admin:match_delete_prompt:${match.id}`, 'Delete Match', ButtonStyle.Danger, match.pub_results > 0),
-        btn('s:edit_matches', '← Back to Matches')
+        btn(`admin:match_reschedule:${match.id}`, 'Reschedule', ButtonStyle.Primary),
+        btn(`admin:match_ping_unchecked:${match.id}`, 'Ping Unchecked', ButtonStyle.Success),
+        btn(`admin:match_swap:${match.id}`, 'Swap Team', ButtonStyle.Secondary, match.pub_results > 0),
+        btn(`admin:match_delete_prompt:${match.id}`, 'Delete', ButtonStyle.Danger, match.pub_results > 0),
+        btn('s:edit_matches', '← Matches')
       )
     ]
   };
@@ -458,6 +468,21 @@ export async function handleStaffAdminButton(interaction, client) {
     return true;
   }
 
+  if (id === 'settings:stream_modal') {
+    if (!await requireAdmin(interaction)) return true;
+    const s = await getGuildSettings(interaction.guildId);
+    const modal = makeModal('modal:settings_stream', 'Set Live Stream URL', [
+      row(text('stream_url', 'YouTube / Twitch URL (blank to clear)', TextInputStyle.Short, {
+        required: false,
+        value: s.streamUrl,
+        placeholder: 'https://youtube.com/live/...',
+        maxLength: 300
+      }))
+    ]);
+    await interaction.showModal(modal);
+    return true;
+  }
+
   if (id === 's:finish_tournament') {
     if (!await requireAdmin(interaction)) return true;
     const tournament = await requireTournament(interaction.guildId);
@@ -516,6 +541,9 @@ export async function handleStaffAdminButton(interaction, client) {
     's:settings',
     'settings:back',
     'settings:toggle_auto',
+    'settings:toggle_threads',
+    'settings:toggle_two_person',
+    'settings:obs_info',
     's:manage_teams',
     's:edit_matches',
     's:amend_results',
@@ -535,6 +563,8 @@ export async function handleStaffAdminButton(interaction, client) {
     'admin:team_remove_prompt:',
     'admin:team_disband_prompt:',
     'admin:team_disband_confirm:',
+    'admin:match_ping_unchecked:',
+    'admin:match_swap:',
     'admin:match_delete_prompt:',
     'admin:match_delete_confirm:',
     'public:post:'
@@ -545,7 +575,12 @@ export async function handleStaffAdminButton(interaction, client) {
   }
 
   /* Buttons clicked INSIDE an ephemeral window update in-place; buttons on public panels open a new ephemeral reply. */
-  const inPlaceButtons = ['settings:back', 'settings:toggle_auto'];
+  const inPlaceButtons = [
+    'settings:back',
+    'settings:toggle_auto',
+    'settings:toggle_threads',
+    'settings:toggle_two_person'
+  ];
   const inPlacePrefixes = [
     's:guide_page:',
     'panel:post:',
@@ -558,6 +593,7 @@ export async function handleStaffAdminButton(interaction, client) {
     'admin:team_remove_prompt:',
     'admin:team_disband_prompt:',
     'admin:team_disband_confirm:',
+    'admin:match_swap:',
     'admin:match_delete_prompt:',
     'admin:match_delete_confirm:'
   ];
@@ -710,6 +746,47 @@ export async function handleStaffAdminButton(interaction, client) {
     await upsertGuildSettings(interaction.guildId, { autoAnnounce: !current.autoAnnounce }, interaction.user.id);
     await refreshPanels(client, interaction.guildId);
     await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
+    return true;
+  }
+
+  if (id === 'settings:toggle_threads') {
+    if (!await requireAdmin(interaction)) return true;
+    const current = await getGuildSettings(interaction.guildId);
+    await upsertGuildSettings(interaction.guildId, { autoThreads: !current.autoThreads }, interaction.user.id);
+    await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
+    return true;
+  }
+
+  if (id === 'settings:toggle_two_person') {
+    if (!await requireAdmin(interaction)) return true;
+    const current = await getGuildSettings(interaction.guildId);
+    await upsertGuildSettings(interaction.guildId, { requireTwoPersonApproval: !current.requireTwoPersonApproval }, interaction.user.id);
+    await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
+    return true;
+  }
+
+  if (id === 'settings:obs_info') {
+    if (!await requireAdmin(interaction)) return true;
+    const settings = await getGuildSettings(interaction.guildId);
+    const port = process.env.PORT || 3000;
+    const base = (process.env.PUBLIC_URL || `http://localhost:${port}`).replace(/\/+$/, '');
+    await replyEphemeral(interaction, {
+      embeds: [
+        embed(
+          'OBS Studio & Live Stream URLs',
+          [
+            `Add these URLs as **Browser Sources** in OBS Studio (e.g. \`1920x1080\`):`,
+            `• **Live Standings Overlay (Transparent):** \`${base}/overlay?mode=leaderboard&limit=16\``,
+            `• **Bottom Ticker Overlay (Transparent):** \`${base}/overlay?mode=ticker\``,
+            `• **Lobby Slot & Check-In Overlay:** \`${base}/overlay?mode=lobby&match=1\``,
+            `• **Full Public Spectator Portal:** \`${base}/standings\``,
+            `• **Sanitized Live JSON API:** \`${base}/api/live\``,
+            settings.streamUrl ? `\nConfigured Watch Link: ${settings.streamUrl}` : ''
+          ].join('\n'),
+          0x5865f2
+        )
+      ]
+    });
     return true;
   }
 
@@ -902,6 +979,83 @@ export async function handleStaffAdminButton(interaction, client) {
     return true;
   }
 
+  if (id.startsWith('admin:match_ping_unchecked:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const matchId = id.slice('admin:match_ping_unchecked:'.length);
+    const settings = await getGuildSettings(interaction.guildId);
+    const match = await one('SELECT * FROM matches WHERE id = $1', [matchId]);
+    if (!match) throw userError('Match not found.');
+
+    const missing = await q(
+      `SELECT t.tag, t.name, t.role_id, mt.slot
+       FROM match_teams mt
+       JOIN teams t ON t.id = mt.team_id
+       WHERE mt.match_id = $1 AND mt.check_in_status <> 'CHECKED_IN'
+       ORDER BY mt.slot`,
+      [matchId]
+    );
+
+    if (!missing.length) {
+      await replyEphemeral(interaction, { content: '✅ All slotted teams have already checked in!' });
+      return true;
+    }
+
+    const targetChannelId = match.thread_id || settings.publicChannelId || interaction.channelId;
+    const targetChannel = await client.channels.fetch(targetChannelId).catch(() => null);
+    if (!targetChannel?.isTextBased()) {
+      throw userError('Target channel/thread is unavailable to send check-in ping.');
+    }
+
+    const roleIds = missing.map(m => m.role_id).filter(Boolean);
+    const mentions = missing.map(m => (m.role_id ? `<@&${m.role_id}>` : `[${m.tag}]`)).join(' ');
+
+    await targetChannel.send({
+      content: `⏰ **Check-In Reminder — M${match.match_number} Lobby ${match.lobby_name}**\nMissing check-in (${missing.length} teams): ${mentions}\nCaptains/players: open **My Schedule** -> select this match -> tap **Check In Ready**.`,
+      allowedMentions: { roles: roleIds }
+    });
+
+    await replyEphemeral(interaction, {
+      content: `📣 Pinged **${missing.length}** unchecked team(s) in <#${targetChannel.id}>.`
+    });
+    return true;
+  }
+
+  if (id.startsWith('admin:match_swap:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const matchId = id.slice('admin:match_swap:'.length);
+    const slotted = await q(
+      `SELECT mt.slot, t.id, t.tag, t.name, mt.check_in_status
+       FROM match_teams mt
+       JOIN teams t ON t.id = mt.team_id
+       WHERE mt.match_id = $1
+       ORDER BY mt.slot`,
+      [matchId]
+    );
+    if (!slotted.length) throw userError('No teams assigned to this match.');
+
+    await replyEphemeral(interaction, {
+      embeds: [embed('Swap Team (Step 1/2)', 'Select the **no-show / outgoing** team to replace:', 0xf0b232)],
+      components: [
+        row(
+          new StringSelectMenuBuilder()
+            .setCustomId(`admin:swap_remove_select:${matchId}`)
+            .setPlaceholder('Choose team to replace')
+            .setMinValues(1)
+            .setMaxValues(1)
+            .addOptions(
+              slotted.slice(0, 25).map(t => ({
+                label: truncate(`Slot ${t.slot}: [${t.tag}] ${t.name}`, 100),
+                value: t.id,
+                description: `Check-in: ${t.check_in_status}`
+              }))
+            )
+        ),
+        row(btn('s:edit_matches', 'Cancel'))
+      ]
+    });
+    return true;
+  }
+
   if (id.startsWith('admin:match_delete_prompt:')) {
     if (!await requireAdmin(interaction)) return true;
     const matchId = id.slice('admin:match_delete_prompt:'.length);
@@ -1054,7 +1208,9 @@ export async function handleStaffAdminSelect(interaction, client) {
     'settings:role:',
     'admin:team_select',
     'admin:team_remove_select:',
-    'admin:match_select'
+    'admin:match_select',
+    'admin:swap_remove_select:',
+    'admin:swap_add_select:'
   ];
 
   if (!handledPrefixes.some(p => id === p || id.startsWith(p))) {
@@ -1150,6 +1306,114 @@ export async function handleStaffAdminSelect(interaction, client) {
     return true;
   }
 
+  if (id.startsWith('admin:swap_remove_select:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const matchId = id.slice('admin:swap_remove_select:'.length);
+    const removeTeamId = interaction.values[0];
+
+    const match = await one(
+      `SELECT m.*, s.round_number
+       FROM matches m JOIN stages s ON s.id = m.stage_id
+       WHERE m.id = $1`,
+      [matchId]
+    );
+    if (!match) throw userError('Match not found.');
+
+    const candidates = await q(
+      `SELECT t.id, t.tag, t.name
+       FROM teams t
+       WHERE t.tournament_id = $1
+         AND t.roster_locked = TRUE
+         AND NOT EXISTS (
+           SELECT 1 FROM match_teams mt WHERE mt.match_id = $2 AND mt.team_id = t.id
+         )
+         AND (
+           $3::int = 1
+           OR EXISTS (
+             SELECT 1 FROM qualifications q_in
+             WHERE q_in.next_stage_id = $4 AND q_in.team_id = t.id AND q_in.status = 'QUALIFIED'
+           )
+         )
+       ORDER BY t.tag
+       LIMIT 25`,
+      [match.tournament_id, matchId, match.round_number, match.stage_id]
+    );
+
+    if (!candidates.length) {
+      await replyEphemeral(interaction, {
+        content: 'No reserve/unassigned locked teams available for this stage.',
+        embeds: [],
+        components: [row(btn('s:edit_matches', '← Back to Matches'))]
+      });
+      return true;
+    }
+
+    await replyEphemeral(interaction, {
+      embeds: [embed('Swap Team (Step 2/2)', 'Select the **replacement** team to place in that slot:', 0xf0b232)],
+      components: [
+        row(
+          new StringSelectMenuBuilder()
+            .setCustomId(`admin:swap_add_select:${matchId}:${removeTeamId}`)
+            .setPlaceholder('Choose replacement team')
+            .setMinValues(1)
+            .setMaxValues(1)
+            .addOptions(
+              candidates.map(t => ({
+                label: truncate(`[${t.tag}] ${t.name}`, 100),
+                value: t.id
+              }))
+            )
+        ),
+        row(btn('s:edit_matches', 'Cancel'))
+      ]
+    });
+    return true;
+  }
+
+  if (id.startsWith('admin:swap_add_select:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const [, , matchId, removeTeamId] = id.split(':');
+    const addTeamId = interaction.values[0];
+    const settings = await getGuildSettings(interaction.guildId);
+
+    await tx(async c => {
+      const pubRes = await c.query(
+        `SELECT COUNT(*)::int AS cnt FROM results WHERE match_id = $1 AND status = 'PUBLISHED'`,
+        [matchId]
+      );
+      if (pubRes.rows[0].cnt > 0) {
+        throw userError('Cannot swap teams after results are published.');
+      }
+
+      const upd = await c.query(
+        `UPDATE match_teams
+         SET team_id = $3, check_in_status = 'PENDING'
+         WHERE match_id = $1 AND team_id = $2
+         RETURNING slot`,
+        [matchId, removeTeamId, addTeamId]
+      );
+      if (!upd.rows.length) {
+        throw userError('Outgoing team is no longer assigned to this match.');
+      }
+
+      await audit(
+        {
+          guildId: interaction.guildId,
+          actorId: interaction.user.id,
+          action: 'MATCH_TEAM_SWAPPED',
+          entityType: 'match',
+          entityId: matchId,
+          before: { teamId: removeTeamId, slot: upd.rows[0].slot },
+          after: { teamId: addTeamId, slot: upd.rows[0].slot }
+        },
+        c
+      );
+    });
+
+    await replyEphemeral(interaction, await buildAdminMatchPayload(matchId, settings.timezone));
+    return true;
+  }
+
   return false;
 }
 
@@ -1162,6 +1426,7 @@ export async function handleStaffAdminModal(interaction, client) {
   const handled = [
     'modal:settings_rules',
     'modal:settings_scoring',
+    'modal:settings_stream',
     'modal:admin_team_search',
     'modal:admin_verify_override',
     'modal:finish_tournament'
@@ -1175,7 +1440,7 @@ export async function handleStaffAdminModal(interaction, client) {
     return false;
   }
 
-  const inPlaceModals = ['modal:settings_rules', 'modal:settings_scoring', 'modal:admin_team_search'];
+  const inPlaceModals = ['modal:settings_rules', 'modal:settings_scoring', 'modal:settings_stream', 'modal:admin_team_search'];
   if (inPlaceModals.includes(id) || id.startsWith('modal:match_reschedule:')) {
     await deferInPlace(interaction);
   } else {
@@ -1229,6 +1494,17 @@ export async function handleStaffAdminModal(interaction, client) {
       { killPointsPerKill, placementPoints: rawPts, mapRotation },
       interaction.user.id
     );
+    await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
+    return true;
+  }
+
+  if (id === 'modal:settings_stream') {
+    if (!await requireAdmin(interaction)) return true;
+    const raw = interaction.fields.getTextInputValue('stream_url').trim();
+    if (raw && !/^https?:\/\/\S+$/i.test(raw)) {
+      throw userError('Stream URL must start with http:// or https:// (or leave blank to clear).');
+    }
+    await upsertGuildSettings(interaction.guildId, { streamUrl: raw || null }, interaction.user.id);
     await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
     return true;
   }

@@ -1,5 +1,6 @@
 import {
   AttachmentBuilder,
+  ChannelType,
   Client,
   GatewayIntentBits,
   Events,
@@ -16,7 +17,9 @@ import { DateTime } from 'luxon';
 
 import { config, assertConfig } from './config.js';
 import { pool, q, one, tx, audit, enqueue, shortId } from './db.js';
+import { encryptSecret, decryptSecret } from './crypto.js';
 import { getGuildSettings, upsertGuildSettings } from './settings.js';
+import { registerBroadcastRoutes } from './web/broadcast.js';
 import {
   userError,
   truncate,
@@ -185,6 +188,7 @@ async function lobbyCardPayload(matchId, discordUserId) {
 
   const settings = await getGuildSettings(team.guild_id);
   const checkedIn = assigned.check_in_status === 'CHECKED_IN';
+  const decryptedPassword = match.room_password ? decryptSecret(match.room_password) : '';
 
   const card = embed(
     `Lobby Card — ${match.stage_name}`,
@@ -196,7 +200,7 @@ async function lobbyCardPayload(matchId, discordUserId) {
     { name: 'Team', value: `${team.name} [${team.tag}]`, inline: true },
     { name: 'Check-In', value: checkedIn ? '✅ CHECKED IN' : '⏳ PENDING (Tap Check In Ready)', inline: true },
     { name: 'Room ID', value: match.room_id || 'Not entered yet', inline: true },
-    { name: 'Password', value: match.room_password || 'Not entered yet', inline: true },
+    { name: 'Password', value: decryptedPassword || 'Not entered yet', inline: true },
     { name: 'Discord nickname', value: `\`${snapshot.discord_nickname}\``, inline: false },
     { name: 'Expected match name', value: `\`${snapshot.expected_match_name}\``, inline: false },
     { name: 'BGMI UID', value: `\`${snapshot.bgmi_uid}\``, inline: true }
@@ -687,13 +691,8 @@ async function sendReminders() {
 
   for (const match of upcoming) {
     const settings = await getGuildSettings(match.guild_id);
-    if (!settings.staffChannelId) continue;
-
-    const channel = await client.channels
-      .fetch(settings.staffChannelId)
-      .catch(() => null);
-
-    if (!channel?.isTextBased()) continue;
+    const playerTargetId = match.thread_id || settings.publicChannelId;
+    if (!settings.staffChannelId && !playerTargetId) continue;
 
     const minutes = Math.ceil((new Date(match.scheduled_at).getTime() - Date.now()) / 60000);
 
@@ -721,13 +720,41 @@ async function sendReminders() {
       `M${match.match_number} • Lobby ${match.lobby_name} starts at ${formatWhen(match.scheduled_at, settings.timezone)}.`
     ).addFields({
       name: 'Player action',
-      value: 'Open **My Schedule**, select this match, and follow the exact match-name instruction.'
+      value: 'Open **My Schedule**, select this match, tap **Check In Ready**, and follow the exact match-name instruction.'
     });
 
-    await channel.send({
-      embeds: [reminder],
-      allowedMentions: { parse: [] }
-    }).catch(error => console.error('Reminder send failed:', error));
+    if (settings.staffChannelId) {
+      const staffCh = await client.channels.fetch(settings.staffChannelId).catch(() => null);
+      if (staffCh?.isTextBased()) {
+        await staffCh.send({
+          embeds: [reminder],
+          allowedMentions: { parse: [] }
+        }).catch(error => console.error('Staff reminder send failed:', error));
+      }
+    }
+
+    if (playerTargetId) {
+      const playerCh = await client.channels.fetch(playerTargetId).catch(() => null);
+      if (playerCh?.isTextBased()) {
+        const matchTeams = await q(
+          `SELECT t.tag, t.role_id
+           FROM match_teams mt
+           JOIN teams t ON t.id = mt.team_id
+           WHERE mt.match_id = $1`,
+          [match.id]
+        );
+        const roleIds = matchTeams.map(t => t.role_id).filter(Boolean);
+        const rolePing = roleIds.length ? roleIds.map(r => `<@&${r}>`).join(' ') : '';
+
+        await playerCh.send({
+          content: rolePing
+            ? `⏰ **${kind} Alert — M${match.match_number} Lobby ${match.lobby_name}**\n${truncate(rolePing, 1600)}`
+            : `⏰ **${kind} Alert — M${match.match_number} Lobby ${match.lobby_name}**`,
+          embeds: [reminder],
+          allowedMentions: { roles: roleIds }
+        }).catch(error => console.error('Player reminder send failed:', error));
+      }
+    }
   }
 }
 
@@ -1136,9 +1163,10 @@ async function handleButton(interaction) {
       return replyEphemeral(interaction, { content: 'No confirmed teams yet.' });
     }
 
-    const lines = rows.slice(0, 20).map((r, index) =>
-      `**${index + 1}.** [${r.tag}] ${r.name} — ${r.cumulative_points} pts • ${r.total_kills} kills`
-    );
+    const lines = rows.slice(0, 20).map((r, index) => {
+      const wwcd = r.wwcd ? ` • 🍗${r.wwcd}` : '';
+      return `**${index + 1}.** [${r.tag}] ${r.name} — **${r.cumulative_points} pts** (${r.total_kills} kills${wwcd})`;
+    });
 
     return replyEphemeral(interaction, {
       embeds: [embed(`${stage.name} Standings`, lines.join('\n'))]
@@ -1184,7 +1212,7 @@ async function handleButton(interaction) {
       `SELECT * FROM pending_registrations
        WHERE status = 'PENDING'
        ORDER BY created_at
-       LIMIT 8`
+       LIMIT 6`
     );
 
     if (!pending.length) {
@@ -1200,9 +1228,14 @@ async function handleButton(interaction) {
         description: 'Show raw form payload'
       });
       options.push({
+        label: truncate(`Auto-Stage Team ${token}`, 100),
+        value: `stage:${registration.id}`,
+        description: 'Create verified players & DRAFT team automatically'
+      });
+      options.push({
         label: truncate(`Approve ${token}`, 100),
         value: `approve:${registration.id}`,
-        description: 'Mark as reviewed'
+        description: 'Mark as reviewed only'
       });
       options.push({
         label: truncate(`Reject ${token}`, 100),
@@ -1757,7 +1790,7 @@ async function handleStringSelect(interaction) {
           maxLength: 64
         })),
         row(text('room_password', 'Room Password', TextInputStyle.Short, {
-          value: match.room_password || '',
+          value: match.room_password ? decryptSecret(match.room_password) : '',
           maxLength: 64
         })),
         row(text('notes', 'Notes (optional)', TextInputStyle.Paragraph, {
@@ -1797,6 +1830,12 @@ async function handleStringSelect(interaction) {
         row(text('csv', 'CSV rows: TAG,rank,kills', TextInputStyle.Paragraph, {
           placeholder: 'ABCD,1,8\nWXYZ,2,5',
           maxLength: 4000
+        })),
+        row(text('proof_url', 'Scoreboard Screenshot URL (optional)', TextInputStyle.Short, {
+          required: false,
+          value: match.proof_url || '',
+          placeholder: 'https://cdn.discordapp.com/...',
+          maxLength: 400
         }))
       ]
     );
@@ -1887,7 +1926,7 @@ async function handleStringSelect(interaction) {
     if (!await requireStaff(interaction)) return;
 
     const [action, regId] = value.split(':');
-    if (!['view', 'approve', 'reject'].includes(action) || !regId) {
+    if (!['view', 'stage', 'approve', 'reject'].includes(action) || !regId) {
       throw userError('Invalid import queue action.');
     }
 
@@ -1907,6 +1946,120 @@ async function handleStringSelect(interaction) {
             `Status: **${reg.status}** | Token: \`${reg.token || 'none'}\`\n\`\`\`json\n${truncate(payloadText, 3500)}\n\`\`\`${truncate(errorsText, 300)}`
           )
         ]
+      });
+    }
+
+    if (action === 'stage') {
+      const staged = await tx(async c => {
+        const regRes = await c.query(
+          'SELECT * FROM pending_registrations WHERE id = $1 FOR UPDATE',
+          [regId]
+        );
+        const reg = regRes.rows[0];
+        if (!reg) throw userError('Registration entry not found.');
+        if (reg.status !== 'PENDING') {
+          throw userError(`Submission is already ${reg.status}.`);
+        }
+
+        const tournament = await requireTournament(interaction.guildId, c);
+        const answers = reg.raw_payload?.answers || {};
+        const teamName = String(answers['Team name'] || '').trim();
+        const teamTag = String(answers['Team tag'] || '').trim().toUpperCase();
+        const capId = String(answers['Captain Discord user ID'] || '').replace(/\D/g, '');
+        const capUid = String(answers['Captain BGMI UID'] || '').replace(/\D/g, '');
+        const capIgn = String(answers['Captain exact IGN'] || '').trim();
+
+        if (!teamName || !/^[A-Z0-9]{2,5}$/.test(teamTag) || !capId || !/^\d{5,20}$/.test(capUid) || !capIgn) {
+          throw userError('Form submission is missing valid Team name, 2-5 char Tag, Captain Discord ID, BGMI UID, or IGN.');
+        }
+
+        const rosterEntries = [{ discordId: capId, uid: capUid, ign: capIgn, role: 'CAPTAIN' }];
+        const slotKeys = [
+          ['Player 2 Discord ID', 'Player 2 BGMI UID', 'Player 2 IGN', 'PLAYER'],
+          ['Player 3 Discord ID', 'Player 3 BGMI UID', 'Player 3 IGN', 'PLAYER'],
+          ['Player 4 Discord ID', 'Player 4 BGMI UID', 'Player 4 IGN', 'PLAYER'],
+          ['Substitute Discord ID', 'Substitute BGMI UID', 'Substitute IGN', 'SUB']
+        ];
+        for (const [idKey, uidKey, ignKey, role] of slotKeys) {
+          const dId = String(answers[idKey] || '').replace(/\D/g, '');
+          const bUid = String(answers[uidKey] || '').replace(/\D/g, '');
+          const pIgn = String(answers[ignKey] || '').trim();
+          if (dId && /^\d{5,20}$/.test(bUid) && pIgn) {
+            rosterEntries.push({ discordId: dId, uid: bUid, ign: pIgn, role });
+          }
+        }
+
+        const dupTeam = await c.query(
+          `SELECT 1 FROM teams WHERE tournament_id = $1 AND (UPPER(tag) = $2 OR LOWER(name) = LOWER($3)) LIMIT 1`,
+          [tournament.id, teamTag, teamName]
+        );
+        if (dupTeam.rows.length) {
+          throw userError(`A team named "${teamName}" or tag [${teamTag}] already exists.`);
+        }
+
+        const newTeamId = shortId('team');
+        await c.query(
+          `INSERT INTO teams (id, tournament_id, guild_id, name, tag, captain_discord_id, status, roster_locked)
+           VALUES ($1, $2, $3, $4, $5, $6, 'DRAFT', FALSE)`,
+          [newTeamId, tournament.id, interaction.guildId, teamName, teamTag, capId]
+        );
+
+        for (const entry of rosterEntries) {
+          await c.query(
+            `INSERT INTO players (
+               guild_id, discord_user_id, bgmi_uid, ign, registration_token,
+               verification_status, verified_at, verified_by
+             ) VALUES ($1, $2, $3, $4, $5, 'VERIFIED', now(), $6)
+             ON CONFLICT (guild_id, discord_user_id) DO UPDATE SET
+               bgmi_uid = EXCLUDED.bgmi_uid,
+               ign = EXCLUDED.ign,
+               verification_status = 'VERIFIED',
+               verified_at = now(),
+               verified_by = EXCLUDED.verified_by,
+               updated_at = now()`,
+            [interaction.guildId, entry.discordId, entry.uid, entry.ign, reg.token, interaction.user.id]
+          );
+
+          await c.query(
+            `INSERT INTO team_members (team_id, tournament_id, discord_user_id, role)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (tournament_id, discord_user_id) DO NOTHING`,
+            [newTeamId, tournament.id, entry.discordId, entry.role]
+          );
+
+          await enqueue(
+            'ASSIGN_VERIFIED_ROLE',
+            { guildId: interaction.guildId, discordUserId: entry.discordId, verified: true },
+            c
+          );
+        }
+
+        await c.query(
+          `UPDATE pending_registrations
+           SET status = 'STAGED', reviewed_by = $2, reviewed_at = now()
+           WHERE id = $1`,
+          [regId, interaction.user.id]
+        );
+
+        await audit(
+          {
+            guildId: interaction.guildId,
+            actorId: interaction.user.id,
+            action: 'FORM_IMPORT_STAGED',
+            entityType: 'team',
+            entityId: newTeamId,
+            after: { regId, teamTag, teamName, memberCount: rosterEntries.length }
+          },
+          c
+        );
+
+        return { teamId: newTeamId, teamTag, teamName, count: rosterEntries.length };
+      });
+
+      scheduleOutboxKick();
+      await refreshPanels(client, interaction.guildId);
+      return replyEphemeral(interaction, {
+        content: `✅ Staged **[${staged.teamTag}] ${staged.teamName}** as a DRAFT team with **${staged.count}** verified player(s). Captain can open **My Team -> Finalize Roster** to lock.`
       });
     }
 
@@ -1952,6 +2105,7 @@ async function handleStringSelect(interaction) {
     if (!await requireStaff(interaction)) return;
 
     const matchId = value;
+    const settings = await getGuildSettings(interaction.guildId);
 
     const published = await tx(async c => {
       const matchRes = await c.query(
@@ -1969,6 +2123,18 @@ async function handleStringSelect(interaction) {
       );
       if (existingPublished.rows[0].cnt > 0) {
         throw userError('Results for this match are already published and cannot be overwritten.');
+      }
+
+      if (settings.requireTwoPersonApproval) {
+        const selfSubmitted = await c.query(
+          `SELECT 1 FROM results
+           WHERE match_id = $1 AND status = 'DRAFT' AND submitted_by = $2
+           LIMIT 1`,
+          [matchId, interaction.user.id]
+        );
+        if (selfSubmitted.rows.length) {
+          throw userError('Two-person approval is enabled in Bot Settings: a different Mod/Admin must publish these results.');
+        }
       }
 
       const updated = await c.query(
@@ -1992,7 +2158,7 @@ async function handleStringSelect(interaction) {
           action: 'MATCH_RESULTS_PUBLISHED',
           entityType: 'match',
           entityId: matchId,
-          after: { rowCount: updated.rows.length }
+          after: { rowCount: updated.rows.length, proofUrl: match.proof_url || null }
         },
         c
       );
@@ -2009,7 +2175,13 @@ async function handleStringSelect(interaction) {
       return { match, rows: summaryRows.rows };
     });
 
-    const settings = await getGuildSettings(interaction.guildId);
+    if (published.match.thread_id) {
+      const thread = await client.channels.fetch(published.match.thread_id).catch(() => null);
+      if (thread?.isThread?.()) {
+        await thread.setArchived(true, 'Match results published').catch(() => {});
+      }
+    }
+
     if (settings.autoAnnounce && settings.publicChannelId) {
       await postPublicBoard(client, interaction.guildId, 'standings', published.match.stage_id).catch(() => {});
     }
@@ -2018,6 +2190,9 @@ async function handleStringSelect(interaction) {
     const lines = published.rows.map(r =>
       `**#${r.rank}** [${r.tag}] ${r.name} — ${r.kills} kills • ${r.total_points} pts`
     );
+    if (published.match.proof_url) {
+      lines.push(`\nProof: ${published.match.proof_url}`);
+    }
 
     return replyEphemeral(interaction, {
       embeds: [
@@ -2682,6 +2857,55 @@ async function handleModal(interaction) {
       return res.rows.sort((a, b) => a.match_number - b.match_number || a.lobby_name.localeCompare(b.lobby_name));
     });
 
+    let createdThreads = 0;
+    if (settings.autoThreads && settings.publicChannelId) {
+      const parentCh = await client.channels.fetch(settings.publicChannelId).catch(() => null);
+      if (parentCh?.threads?.create) {
+        for (const match of publishedMatches.slice(0, 10)) {
+          try {
+            let thread = await parentCh.threads.create({
+              name: truncate(`M${match.match_number}-Lobby-${match.lobby_name}`, 100),
+              type: ChannelType.PrivateThread,
+              reason: 'Auto-created lobby thread on Schedule Publish'
+            }).catch(() =>
+              parentCh.threads.create({
+                name: truncate(`M${match.match_number}-Lobby-${match.lobby_name}`, 100),
+                type: ChannelType.PublicThread,
+                reason: 'Auto-created lobby thread on Schedule Publish'
+              })
+            );
+            if (thread) {
+              createdThreads += 1;
+              await q('UPDATE matches SET thread_id = $1 WHERE id = $2', [thread.id, match.id]);
+              const rosterUsers = await q(
+                `SELECT DISTINCT rs.discord_user_id
+                 FROM match_teams mt
+                 JOIN roster_snapshots rs ON rs.team_id = mt.team_id
+                 WHERE mt.match_id = $1`,
+                [match.id]
+              );
+              for (const u of rosterUsers) {
+                if (!String(u.discord_user_id).startsWith('990000000000')) {
+                  await thread.members.add(u.discord_user_id).catch(() => {});
+                }
+              }
+              await thread.send({
+                embeds: [
+                  embed(
+                    `Lobby Thread — M${match.match_number} Lobby ${match.lobby_name}`,
+                    `Scheduled: ${formatWhen(match.scheduled_at, settings.timezone)}${match.notes ? `\n${match.notes}` : ''}\nOpen **My Schedule** on the Member Panel for your private Room ID & Password and tap **Check In Ready**.`
+                  )
+                ],
+                allowedMentions: { parse: [] }
+              }).catch(() => {});
+            }
+          } catch {
+            // Skip thread creation failure for individual matches.
+          }
+        }
+      }
+    }
+
     if (settings.autoAnnounce && settings.publicChannelId) {
       await postPublicBoard(client, interaction.guildId, 'schedule', normalizedDayDate).catch(() => {});
     }
@@ -2690,12 +2914,13 @@ async function handleModal(interaction) {
     const lines = publishedMatches.slice(0, 15).map(m =>
       `• M${m.match_number} Lobby ${m.lobby_name} — ${formatWhen(m.scheduled_at, settings.timezone)}`
     );
+    const threadMsg = createdThreads ? `\nAuto-created **${createdThreads}** lobby thread(s).` : '';
 
     return replyEphemeral(interaction, {
       embeds: [
         embed(
           `Schedule Published — ${normalizedDayDate}`,
-          `Published **${publishedMatches.length}** matches.\n\n${lines.join('\n')}`
+          `Published **${publishedMatches.length}** matches.${threadMsg}\n\n${lines.join('\n')}`
         )
       ]
     });
@@ -2881,11 +3106,13 @@ async function handleModal(interaction) {
       const match = matchRes.rows[0];
       if (!match) throw userError('That match no longer exists.');
 
+      const encryptedPassword = encryptSecret(roomPassword);
+
       await c.query(
         `UPDATE matches
          SET room_id = $2, room_password = $3, notes = $4
          WHERE id = $1`,
-        [matchId, roomId, roomPassword, notes]
+        [matchId, roomId, encryptedPassword, notes]
       );
 
       await audit(
@@ -2925,6 +3152,11 @@ async function handleModal(interaction) {
 
     const matchId = id.slice('modal:upload_results:'.length);
     const csv = interaction.fields.getTextInputValue('csv');
+    const proofUrlRaw = interaction.fields.getTextInputValue('proof_url').trim();
+    if (proofUrlRaw && !/^https?:\/\/\S+$/i.test(proofUrlRaw)) {
+      throw userError('Proof screenshot URL must start with http:// or https:// (or leave blank).');
+    }
+    const proofUrl = proofUrlRaw || null;
 
     const preview = await tx(async c => {
       const matchRes = await c.query(
@@ -2960,6 +3192,10 @@ async function handleModal(interaction) {
 
       const parsedRows = parseResultCsv(csv, teamByTag, settings);
 
+      if (proofUrl !== null) {
+        await c.query('UPDATE matches SET proof_url = $2 WHERE id = $1', [matchId, proofUrl]);
+      }
+
       await c.query(
         `DELETE FROM results WHERE match_id = $1 AND status = 'DRAFT'`,
         [matchId]
@@ -2991,12 +3227,12 @@ async function handleModal(interaction) {
           action: 'MATCH_RESULTS_UPLOADED_DRAFT',
           entityType: 'match',
           entityId: matchId,
-          after: { rowCount: parsedRows.length }
+          after: { rowCount: parsedRows.length, proofUrl }
         },
         c
       );
 
-      return { match, rows: parsedRows.sort((a, b) => a.rank - b.rank) };
+      return { match, rows: parsedRows.sort((a, b) => a.rank - b.rank), proofUrl };
     });
 
     await refreshPanels(client, interaction.guildId);
@@ -3004,6 +3240,9 @@ async function handleModal(interaction) {
     const lines = preview.rows.map(r =>
       `#${r.rank} [${r.tag}] — ${r.kills} kills (${r.placementPoints} + ${r.killPoints} = **${r.totalPoints} pts**)`
     );
+    if (preview.proofUrl) {
+      lines.push(`\nProof: ${preview.proofUrl}`);
+    }
 
     return replyEphemeral(interaction, {
       embeds: [
@@ -3043,6 +3282,8 @@ client.on(Events.InteractionCreate, async interaction => {
 /* -------------------------------------------------------------------------- */
 
 const app = express();
+
+registerBroadcastRoutes(app);
 
 app.get('/health', async (_req, res) => {
   try {

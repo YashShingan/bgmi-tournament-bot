@@ -1,5 +1,7 @@
 import {
+  ActionRowBuilder,
   AttachmentBuilder,
+  ButtonBuilder,
   ButtonStyle,
   ContainerBuilder,
   MessageFlags,
@@ -178,9 +180,10 @@ export async function buildBracketsOverview(guildId, viewerDiscordId, options = 
   } else if (standings.length) {
     const startIdx = safePage * rowPageSize;
     const standSlice = standings.slice(startIdx, startIdx + rowPageSize);
-    const topLines = standSlice.map((r, i) =>
-      `**${startIdx + i + 1}.** [${r.tag}] ${r.name} — ${r.cumulative_points} pts • ${r.total_kills} kills`
-    );
+    const topLines = standSlice.map((r, i) => {
+      const wwcd = r.wwcd ? ` • 🍗${r.wwcd}` : '';
+      return `**${startIdx + i + 1}.** [${r.tag}] ${r.name} — **${r.cumulative_points} pts** (${r.total_kills} kills${wwcd})`;
+    });
     mainEmbed.addFields({
       name: `Live Standings (${standings.length} eligible locked teams)`,
       value: truncate(topLines.join('\n') || 'No entries on this page.', 1024)
@@ -391,6 +394,14 @@ export async function buildPublicScheduleBoard(guildId, dayDate = null) {
       new TextDisplayBuilder().setContent(truncate(lines.join('\n'), 1800))
     );
 
+  if (settings.streamUrl && /^https?:\/\//i.test(settings.streamUrl)) {
+    container.addActionRowComponents(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setLabel('Watch Live Stream').setStyle(ButtonStyle.Link).setURL(settings.streamUrl)
+      )
+    );
+  }
+
   return {
     components: [container],
     flags: MessageFlags.IsComponentsV2,
@@ -402,6 +413,7 @@ export async function buildPublicScheduleBoard(guildId, dayDate = null) {
  * Build public Components v2 Standings announcement for the active or given stage.
  */
 export async function buildPublicStandingsBoard(guildId, stageId = null) {
+  const settings = await getGuildSettings(guildId);
   const tournament = await requireTournament(guildId);
   const stage = stageId
     ? await one('SELECT * FROM stages WHERE id = $1', [stageId])
@@ -411,9 +423,11 @@ export async function buildPublicStandingsBoard(guildId, stageId = null) {
   const rows = await standingsRows(stage.id, tournament.id, undefined, stage.round_number);
   if (!rows.length) return null;
 
-  const lines = rows.slice(0, 20).map((r, i) =>
-    `**${i + 1}.** [${r.tag}] ${r.name} — **${r.cumulative_points} pts** (${r.placement_points} place + ${r.total_kills} kills)`
-  );
+  const lines = rows.slice(0, 20).map((r, i) => {
+    const wwcd = r.wwcd ? ` • 🍗${r.wwcd}` : '';
+    const played = r.matches_played ? ` • ${r.matches_played}M` : '';
+    return `**${i + 1}.** [${r.tag}] ${r.name} — **${r.cumulative_points} pts** (${r.placement_points} place + ${r.total_kills} kills${wwcd}${played})`;
+  });
 
   const container = new ContainerBuilder()
     .setAccentColor(0xf0b232)
@@ -426,6 +440,14 @@ export async function buildPublicStandingsBoard(guildId, stageId = null) {
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(truncate(lines.join('\n'), 1800))
     );
+
+  if (settings.streamUrl && /^https?:\/\//i.test(settings.streamUrl)) {
+    container.addActionRowComponents(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setLabel('Watch Live Stream').setStyle(ButtonStyle.Link).setURL(settings.streamUrl)
+      )
+    );
+  }
 
   return {
     components: [container],
@@ -504,14 +526,17 @@ export async function buildStageCsvAttachments(guildId, stageId) {
     }
   }
 
-  const standingRows = ['rank,team_tag,team_name,total_points,placement_points,total_kills,best_rank'];
+  const standingRows = ['rank,team_tag,team_name,matches_played,wwcd,total_points,placement_points,kill_points,total_kills,best_rank'];
   standings.forEach((r, idx) => {
     standingRows.push([
       idx + 1,
       r.tag,
       r.name,
+      r.matches_played || 0,
+      r.wwcd || 0,
       r.cumulative_points,
       r.placement_points,
+      r.kill_points || 0,
       r.total_kills,
       r.best_rank ?? ''
     ].map(csvCell).join(','));

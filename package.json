@@ -12,6 +12,7 @@
     "deploy": "node src/deploy-commands.js",
     "setup": "npm run migrate && npm run deploy",
     "test": "node --test tests/*.test.js",
+    "backup": "node src/backup.js",
     "seed:demo": "node src/seed-demo.js",
     "seed:clean": "node src/seed-demo.js --clean"
   },

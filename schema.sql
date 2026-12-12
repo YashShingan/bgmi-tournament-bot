@@ -108,10 +108,15 @@ CREATE TABLE IF NOT EXISTS matches (
   room_id TEXT,
   room_password TEXT,
   notes TEXT,
+  thread_id TEXT,
+  proof_url TEXT,
   published_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (stage_id, day_date, match_number, lobby_name)
 );
+
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS thread_id TEXT;
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS proof_url TEXT;
 
 CREATE INDEX IF NOT EXISTS matches_schedule_idx
   ON matches (status, scheduled_at);
@@ -230,6 +235,9 @@ CREATE TABLE IF NOT EXISTS guild_settings (
   placement_points JSONB,
   kill_points_per_kill INTEGER,
   map_rotation TEXT,
+  stream_url TEXT,
+  auto_threads BOOLEAN NOT NULL DEFAULT FALSE,
+  require_two_person_approval BOOLEAN NOT NULL DEFAULT FALSE,
   panel_member_channel_id TEXT,
   panel_member_message_id TEXT,
   panel_staff_channel_id TEXT,
@@ -239,3 +247,6 @@ CREATE TABLE IF NOT EXISTS guild_settings (
 );
 
 ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS map_rotation TEXT;
+ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS stream_url TEXT;
+ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS auto_threads BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS require_two_person_approval BOOLEAN NOT NULL DEFAULT FALSE;

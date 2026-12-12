@@ -10,6 +10,8 @@ npm-debug.log*
 
 # Database dumps & local Docker/Postgres data
 backup*.sql
+backup*.json
+backups/
 *.dump
 pgdata/
 

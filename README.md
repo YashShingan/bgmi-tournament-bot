@@ -8,6 +8,10 @@ Players verify their BGMI UID/IGN, form and lock rosters, view schedules and pri
 
 ## Key Features
 
+- **Live Stream & OBS Broadcast Overlays:** Built-in transparent OBS Browser Source overlays (`GET /overlay?mode=leaderboard|ticker|lobby`), live public spectator portal (`GET /standings`), sanitized `GET /api/live` JSON feed, and configurable **Watch Live Stream** buttons on Discord public boards.
+- **WWCD (`🍗`) & Tie-Breaker Leaderboards:** Standings track Matches Played, WWCD (`rank = 1`), Placement Points, Kill Points, and official BGMI tie-breakers.
+- **Player Reminders, Auto Lobby Threads & No-Show Swap:** T-15 and T-5 alerts ping assigned `TEAM | <TAG>` roles; optional auto-created Discord lobby threads (`auto_threads`); **Ping Unchecked** and 2-step **Swap Team** for no-shows.
+- **Security & Two-Person Result Review:** `room_password` is encrypted at rest with AES-256-GCM; optional **2-Person Review** blocks self-publishing scores; optional scoreboard screenshot proof URL on uploads; 1-click **Auto-Stage Team** from Google Forms `Import Queue`.
 - **Guided Components v2 UI & Staff Guide:** Clean section-grouped Member & Staff panels (`/panel`) with live status counts, next-step hints, and interactive player/staff guides.
 - **In-Discord Bot Settings (`guild_settings`):** Admins (`Manage Server`) configure Staff/Public channels, Discord roles, scoring points, timezone, and roster defaults directly inside Discord without touching `.env`.
 - **Two-Tier Mod vs Admin Controls:** Mods (`STAFF_ROLE_ID`) handle queues, schedules, credentials, draft/publish results, and public boards; Admins (`Manage Server`) also manage Settings, Team/Roster overrides (Unlock/Remove/Disband/Verify Override), Schedule/Result amendments, and Bracket Advancement.
@@ -162,14 +166,18 @@ Because `src/index.js` maintains a persistent **Discord Gateway WebSocket** conn
 ├── src/
 │   ├── index.js               # Discord interactions, Express server, outbox & reminder workers
 │   ├── config.js              # Environment parsing & startup validation
+│   ├── crypto.js              # AES-256-GCM room password encryption/decryption
 │   ├── settings.js            # Per-guild live settings merged over .env defaults
 │   ├── shared.js              # Shared helpers, DB lookups, permissions & CSV scoring
 │   ├── migrate.js             # Executes schema.sql against PostgreSQL
 │   ├── deploy-commands.js     # Registers /panel and /guide guild slash commands
+│   ├── backup.js              # Exports all PostgreSQL tables to gitignored backups/
 │   ├── seed-demo.js           # Optional CLI helper to seed/clean [DMxx] test teams
 │   ├── ui/
 │   │   ├── panels.js          # Components v2 Member/Staff panels, live refresh & guides
 │   │   └── brackets.js        # Stage/lobby brackets viewer, CSV exports & public boards
+│   ├── web/
+│   │   └── broadcast.js       # OBS overlays (/overlay), spectator portal (/standings) & /api/live
 │   └── handlers/
 │       └── staff-admin.js     # Bot Settings, Team Manager, Match/Result Overrides & Public Post
 ├── tests/

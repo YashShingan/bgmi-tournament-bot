@@ -11,6 +11,7 @@ import {
   parseResultCsv,
   seededOrder
 } from '../src/shared.js';
+import { encryptSecret, decryptSecret } from '../src/crypto.js';
 import { buildPlayerGuidePayload, buildStaffGuidePayload } from '../src/ui/panels.js';
 import { buildPublicChampionBoard } from '../src/ui/brackets.js';
 
@@ -104,4 +105,14 @@ test('Staff/Player guides and Champion Podium build valid Discord payloads', () 
     ]
   );
   assert.equal(podium.components.length, 1);
+});
+
+test('encryptSecret and decryptSecret protect room passwords with AES-256-GCM and keep legacy plaintext working', () => {
+  const key = 'test-secret-key-for-unit-tests';
+  const encrypted = encryptSecret('RoomPass#123', key);
+  assert.equal(encrypted.startsWith('enc:v1:'), true);
+  assert.notEqual(encrypted, 'RoomPass#123');
+  assert.equal(decryptSecret(encrypted, key), 'RoomPass#123');
+  assert.equal(decryptSecret(encrypted, 'wrong-key'), '');
+  assert.equal(decryptSecret('legacy-plain', key), 'legacy-plain');
 });
