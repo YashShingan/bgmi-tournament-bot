@@ -10,7 +10,10 @@
     "start": "node src/index.js",
     "migrate": "node src/migrate.js",
     "deploy": "node src/deploy-commands.js",
-    "setup": "npm run migrate && npm run deploy"
+    "setup": "npm run migrate && npm run deploy",
+    "test": "node --test tests/*.test.js",
+    "seed:demo": "node src/seed-demo.js",
+    "seed:clean": "node src/seed-demo.js --clean"
   },
   "dependencies": {
     "discord.js": "^14.0.0",

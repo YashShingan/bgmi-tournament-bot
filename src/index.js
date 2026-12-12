@@ -1,4 +1,5 @@
 import {
+  AttachmentBuilder,
   Client,
   GatewayIntentBits,
   Events,
@@ -30,6 +31,7 @@ import {
   requireAdmin,
   replyEphemeral,
   deferEphemeral,
+  deferInPlace,
   errorReply,
   notifyStaff,
   lobbyLabelForIndex,
@@ -164,7 +166,7 @@ async function lobbyCardPayload(matchId, discordUserId) {
   }
 
   const assigned = await one(
-    `SELECT slot FROM match_teams
+    `SELECT slot, check_in_status FROM match_teams
      WHERE match_id = $1 AND team_id = $2`,
     [matchId, team.id]
   );
@@ -182,6 +184,7 @@ async function lobbyCardPayload(matchId, discordUserId) {
   }
 
   const settings = await getGuildSettings(team.guild_id);
+  const checkedIn = assigned.check_in_status === 'CHECKED_IN';
 
   const card = embed(
     `Lobby Card — ${match.stage_name}`,
@@ -191,6 +194,7 @@ async function lobbyCardPayload(matchId, discordUserId) {
     { name: 'Match', value: `M${match.match_number} • Lobby ${match.lobby_name}`, inline: true },
     { name: 'Slot', value: String(assigned.slot), inline: true },
     { name: 'Team', value: `${team.name} [${team.tag}]`, inline: true },
+    { name: 'Check-In', value: checkedIn ? '✅ CHECKED IN' : '⏳ PENDING (Tap Check In Ready)', inline: true },
     { name: 'Room ID', value: match.room_id || 'Not entered yet', inline: true },
     { name: 'Password', value: match.room_password || 'Not entered yet', inline: true },
     { name: 'Discord nickname', value: `\`${snapshot.discord_nickname}\``, inline: false },
@@ -199,10 +203,251 @@ async function lobbyCardPayload(matchId, discordUserId) {
   );
 
   if (match.notes) {
-    card.addFields({ name: 'Notes', value: truncate(match.notes, 1000) });
+    card.addFields({ name: 'Map / Notes', value: truncate(match.notes, 1000) });
   }
 
-  return { embeds: [card], components: [] };
+  return {
+    embeds: [card],
+    components: [
+      row(
+        btn(
+          `match:checkin:${match.id}`,
+          checkedIn ? 'Checked In ✅' : 'Check In Ready',
+          checkedIn ? ButtonStyle.Secondary : ButtonStyle.Success,
+          checkedIn
+        )
+      )
+    ]
+  };
+}
+
+async function buildVerificationQueuePayload(guildId, page = 0) {
+  const pageSize = 25;
+  const countRow = await one(
+    `SELECT COUNT(*)::int AS cnt FROM players
+     WHERE guild_id = $1 AND verification_status = 'PENDING'`,
+    [guildId]
+  );
+  const total = countRow?.cnt || 0;
+
+  if (!total) {
+    return { content: 'Verification queue is empty.', embeds: [], components: [] };
+  }
+
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.max(0, Math.min(totalPages - 1, page));
+
+  const pending = await q(
+    `SELECT * FROM players
+     WHERE guild_id = $1 AND verification_status = 'PENDING'
+     ORDER BY updated_at
+     LIMIT $2 OFFSET $3`,
+    [guildId, pageSize, safePage * pageSize]
+  );
+
+  const approveOptions = pending.map(p => ({
+    label: truncate(`Approve ${p.ign} • ${p.bgmi_uid}`, 100),
+    value: p.discord_user_id,
+    description: truncate(`User ID ${p.discord_user_id}`, 100)
+  }));
+
+  const rejectOptions = pending.map(p => ({
+    label: truncate(`Reject ${p.ign} • ${p.bgmi_uid}`, 100),
+    value: p.discord_user_id,
+    description: truncate(`User ID ${p.discord_user_id}`, 100)
+  }));
+
+  const lines = pending.slice(0, 25).map(p =>
+    `• <@${p.discord_user_id}> — \`${p.bgmi_uid}\` / \`${p.ign}\``
+  );
+
+  const actionRow = [
+    btn(`s:verify_bulk_approve:${safePage}`, `Approve All (${pending.length})`, ButtonStyle.Success),
+    btn(`s:verify_bulk_reject:${safePage}`, `Reject All (${pending.length})`, ButtonStyle.Danger)
+  ];
+  if (totalPages > 1) {
+    actionRow.push(
+      btn(`s:verify_page:${safePage - 1}`, '← Prev', ButtonStyle.Secondary, safePage <= 0),
+      btn(`s:verify_page:${safePage + 1}`, 'Next →', ButtonStyle.Secondary, safePage >= totalPages - 1)
+    );
+  }
+
+  return {
+    embeds: [
+      embed(
+        `Verification Queue (Page ${safePage + 1}/${totalPages} • ${total} pending)`,
+        lines.join('\n')
+      )
+    ],
+    components: [
+      row(
+        new StringSelectMenuBuilder()
+          .setCustomId('staff:verify_bulk_approve')
+          .setPlaceholder('Select 1 or more players to APPROVE')
+          .setMinValues(1)
+          .setMaxValues(pending.length)
+          .addOptions(approveOptions)
+      ),
+      row(
+        new StringSelectMenuBuilder()
+          .setCustomId('staff:verify_bulk_reject')
+          .setPlaceholder('Select 1 or more players to REJECT')
+          .setMinValues(1)
+          .setMaxValues(pending.length)
+          .addOptions(rejectOptions)
+      ),
+      row(...actionRow)
+    ]
+  };
+}
+
+async function applyBulkVerification(interaction, userIds, approved) {
+  const nextStatus = approved ? 'VERIFIED' : 'REJECTED';
+
+  const processed = await tx(async c => {
+    const out = [];
+    for (const targetUserId of userIds) {
+      const existing = await getPlayer(interaction.guildId, targetUserId, c);
+      if (!existing) continue;
+
+      const res = await c.query(
+        `UPDATE players
+         SET verification_status = $3,
+             verified_at = now(),
+             verified_by = $4,
+             updated_at = now()
+         WHERE guild_id = $1 AND discord_user_id = $2
+         RETURNING *`,
+        [interaction.guildId, targetUserId, nextStatus, interaction.user.id]
+      );
+      if (!res.rows.length) continue;
+
+      await audit(
+        {
+          guildId: interaction.guildId,
+          actorId: interaction.user.id,
+          action: approved ? 'PLAYER_VERIFIED' : 'PLAYER_REJECTED',
+          entityType: 'player',
+          entityId: targetUserId,
+          before: {
+            bgmiUid: existing.bgmi_uid,
+            ign: existing.ign,
+            status: existing.verification_status
+          },
+          after: {
+            bgmiUid: existing.bgmi_uid,
+            ign: existing.ign,
+            status: nextStatus
+          }
+        },
+        c
+      );
+
+      await enqueue(
+        'ASSIGN_VERIFIED_ROLE',
+        {
+          guildId: interaction.guildId,
+          discordUserId: targetUserId,
+          verified: approved
+        },
+        c
+      );
+      out.push(res.rows[0]);
+    }
+    return out;
+  });
+
+  scheduleOutboxKick();
+  await refreshPanels(client, interaction.guildId);
+  return processed;
+}
+
+async function buildStaffMatchPickerPayload(guildId, mode, page = 0) {
+  const settings = await getGuildSettings(guildId);
+  const tournament = await requireTournament(guildId);
+  const stage = await requireStage(tournament.id);
+  const pageSize = 25;
+
+  const isDraftResults = mode === 'publish_result';
+  const countSql = isDraftResults
+    ? `SELECT COUNT(DISTINCT m.id)::int AS cnt
+       FROM results r JOIN matches m ON m.id = r.match_id
+       WHERE r.status = 'DRAFT' AND m.stage_id = $1`
+    : `SELECT COUNT(*)::int AS cnt FROM matches
+       WHERE stage_id = $1 AND status = 'PUBLISHED'`;
+
+  const countRow = await one(countSql, [stage.id]);
+  const total = countRow?.cnt || 0;
+  if (!total) {
+    return {
+      content: isDraftResults ? 'No draft result sets to publish.' : 'No published matches yet.',
+      components: []
+    };
+  }
+
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.max(0, Math.min(totalPages - 1, page));
+
+  const listSql = isDraftResults
+    ? `SELECT DISTINCT m.*
+       FROM results r JOIN matches m ON m.id = r.match_id
+       WHERE r.status = 'DRAFT' AND m.stage_id = $1
+       ORDER BY m.scheduled_at
+       LIMIT $2 OFFSET $3`
+    : `SELECT * FROM matches
+       WHERE stage_id = $1 AND status = 'PUBLISHED'
+       ORDER BY scheduled_at
+       LIMIT $2 OFFSET $3`;
+
+  const matches = await q(listSql, [stage.id, pageSize, safePage * pageSize]);
+
+  const customIdMap = {
+    lobby: 'staff:lobby_select',
+    result: 'staff:result_select',
+    publish_result: 'staff:publish_results_select'
+  };
+  const pageIdMap = {
+    lobby: 'staff:lobby_page',
+    result: 'staff:result_page',
+    publish_result: 'staff:pub_result_page'
+  };
+  const titleMap = {
+    lobby: `Choose a match to enter room credentials (Page ${safePage + 1}/${totalPages}):`,
+    result: `Choose a match to upload results (Page ${safePage + 1}/${totalPages}):`,
+    publish_result: `Choose a match whose results should become visible (Page ${safePage + 1}/${totalPages}):`
+  };
+
+  const components = [
+    row(
+      new StringSelectMenuBuilder()
+        .setCustomId(customIdMap[mode])
+        .setPlaceholder(`Choose a match (Page ${safePage + 1}/${totalPages})`)
+        .setMinValues(1)
+        .setMaxValues(1)
+        .addOptions(
+          matches.map(m => ({
+            label: truncate(`${formatWhen(m.scheduled_at, settings.timezone)} • M${m.match_number} ${m.lobby_name}`, 100),
+            value: m.id,
+            description: mode === 'lobby'
+              ? (m.room_id ? truncate(`Room set: ${m.room_id}`, 100) : 'Room not set')
+              : mode === 'result'
+                ? 'Enter TAG,rank,kills rows'
+                : 'Publish all draft rows for this match'
+          }))
+        )
+    )
+  ];
+
+  if (totalPages > 1) {
+    components.push(
+      row(
+        btn(`${pageIdMap[mode]}:${safePage - 1}`, '← Prev', ButtonStyle.Secondary, safePage <= 0),
+        btn(`${pageIdMap[mode]}:${safePage + 1}`, 'Next →', ButtonStyle.Secondary, safePage >= totalPages - 1)
+      )
+    );
+  }
+
+  return { content: titleMap[mode], components };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -717,14 +962,32 @@ async function handleButton(interaction) {
     return interaction.showModal(modal);
   }
 
-  /* All remaining buttons can be deferred. */
-  await deferEphemeral(interaction);
+  /* All remaining buttons can be deferred (or updated in-place). */
+  const inPlacePlayerStaffButtons = [
+    's:verify_page:',
+    's:verify_bulk_approve:',
+    's:verify_bulk_reject:',
+    'staff:lobby_page:',
+    'staff:result_page:',
+    'staff:pub_result_page:',
+    'match:checkin:'
+  ];
+  if (inPlacePlayerStaffButtons.some(p => id.startsWith(p))) {
+    await deferInPlace(interaction);
+  } else {
+    await deferEphemeral(interaction);
+  }
 
   if (id === 'm:my_team') {
     const tournament = await requireTournament(interaction.guildId);
     const team = await getTeamForUser(tournament.id, interaction.user.id);
 
     if (!team) {
+      const player = await getPlayer(interaction.guildId, interaction.user.id);
+      const statusText = player
+        ? `BGMI Verification: **${player.verification_status}** (\`${player.bgmi_uid}\` / \`${player.ign}\`)`
+        : 'BGMI Verification: **NOT SUBMITTED** — click **Verify BGMI ID** first.';
+
       const pendingInvites = await q(
         `SELECT i.*, t.name AS team_name, t.tag AS team_tag
          FROM team_invites i
@@ -740,7 +1003,9 @@ async function handleButton(interaction) {
       );
 
       if (!pendingInvites.length) {
-        return replyEphemeral(interaction, { content: 'You are not in a team yet.' });
+        return replyEphemeral(interaction, {
+          embeds: [embed('My Team & Verification Status', `${statusText}\n\nYou are not on a team yet.`)]
+        });
       }
 
       const inviteLines = pendingInvites.map(inv =>
@@ -754,7 +1019,7 @@ async function handleButton(interaction) {
       );
 
       return replyEphemeral(interaction, {
-        embeds: [embed('Pending Team Invitations', inviteLines.join('\n'))],
+        embeds: [embed('Pending Team Invitations', `${statusText}\n\n${inviteLines.join('\n')}`)],
         components: actionRows
       });
     }
@@ -887,51 +1152,29 @@ async function handleButton(interaction) {
     return replyEphemeral(interaction, payload);
   }
 
-  if (id === 's:verification_queue') {
+  if (id === 's:verification_queue' || id.startsWith('s:verify_page:')) {
     if (!await requireStaff(interaction)) return;
+    const page = id.startsWith('s:verify_page:') ? Number(id.slice('s:verify_page:'.length)) || 0 : 0;
+    return replyEphemeral(interaction, await buildVerificationQueuePayload(interaction.guildId, page));
+  }
 
+  if (id.startsWith('s:verify_bulk_approve:') || id.startsWith('s:verify_bulk_reject:')) {
+    if (!await requireStaff(interaction)) return;
+    const approved = id.startsWith('s:verify_bulk_approve:');
+    const page = Number(id.split(':').pop()) || 0;
     const pending = await q(
-      `SELECT * FROM players
+      `SELECT discord_user_id FROM players
        WHERE guild_id = $1 AND verification_status = 'PENDING'
        ORDER BY updated_at
-       LIMIT 12`,
-      [interaction.guildId]
+       LIMIT 25 OFFSET $2`,
+      [interaction.guildId, page * 25]
     );
-
-    if (!pending.length) {
-      return replyEphemeral(interaction, { content: 'Verification queue is empty.' });
+    const ids = pending.map(p => p.discord_user_id);
+    if (!ids.length) {
+      return replyEphemeral(interaction, { content: 'Verification queue is empty.', embeds: [], components: [] });
     }
-
-    const options = [];
-    for (const player of pending) {
-      const shortUid = truncate(player.bgmi_uid, 12);
-      options.push({
-        label: truncate(`Approve ${player.ign} • ${shortUid}`, 100),
-        value: `approve:${player.discord_user_id}`,
-        description: truncate(`User ID ${player.discord_user_id}`, 100)
-      });
-      options.push({
-        label: truncate(`Reject ${player.ign} • ${shortUid}`, 100),
-        value: `reject:${player.discord_user_id}`,
-        description: truncate(`User ID ${player.discord_user_id}`, 100)
-      });
-    }
-
-    const select = new StringSelectMenuBuilder()
-      .setCustomId('staff:verify_action')
-      .setPlaceholder('Approve or reject a verification')
-      .setMinValues(1)
-      .setMaxValues(1)
-      .addOptions(options.slice(0, 25));
-
-    const lines = pending.map(p =>
-      `<@${p.discord_user_id}> — \`${p.bgmi_uid}\` / \`${p.ign}\``
-    );
-
-    return replyEphemeral(interaction, {
-      embeds: [embed('Verification Queue', lines.join('\n'))],
-      components: [row(select)]
-    });
+    await applyBulkVerification(interaction, ids, approved);
+    return replyEphemeral(interaction, await buildVerificationQueuePayload(interaction.guildId, 0));
   }
 
   if (id === 's:import_queue') {
@@ -985,115 +1228,22 @@ async function handleButton(interaction) {
     });
   }
 
-  if (id === 's:lobby_credentials') {
+  if (id === 's:lobby_credentials' || id.startsWith('staff:lobby_page:')) {
     if (!await requireStaff(interaction)) return;
-
-    const settings = await getGuildSettings(interaction.guildId);
-    const tournament = await requireTournament(interaction.guildId);
-    const stage = await requireStage(tournament.id);
-
-    const matches = await q(
-      `SELECT * FROM matches
-       WHERE stage_id = $1 AND status = 'PUBLISHED'
-       ORDER BY scheduled_at
-       LIMIT 25`,
-      [stage.id]
-    );
-
-    if (!matches.length) {
-      return replyEphemeral(interaction, { content: 'No published matches yet.' });
-    }
-
-    const select = new StringSelectMenuBuilder()
-      .setCustomId('staff:lobby_select')
-      .setPlaceholder('Choose a match')
-      .setMinValues(1)
-      .setMaxValues(1)
-      .addOptions(matches.map(m => ({
-        label: truncate(`${formatWhen(m.scheduled_at, settings.timezone)} • M${m.match_number} ${m.lobby_name}`, 100),
-        value: m.id,
-        description: m.room_id ? truncate(`Room set: ${m.room_id}`, 100) : 'Room not set'
-      })));
-
-    return replyEphemeral(interaction, {
-      content: 'Choose a match to enter room credentials.',
-      components: [row(select)]
-    });
+    const page = id.startsWith('staff:lobby_page:') ? Number(id.slice('staff:lobby_page:'.length)) || 0 : 0;
+    return replyEphemeral(interaction, await buildStaffMatchPickerPayload(interaction.guildId, 'lobby', page));
   }
 
-  if (id === 's:upload_results') {
+  if (id === 's:upload_results' || id.startsWith('staff:result_page:')) {
     if (!await requireStaff(interaction)) return;
-
-    const settings = await getGuildSettings(interaction.guildId);
-    const tournament = await requireTournament(interaction.guildId);
-    const stage = await requireStage(tournament.id);
-
-    const matches = await q(
-      `SELECT * FROM matches
-       WHERE stage_id = $1 AND status = 'PUBLISHED'
-       ORDER BY scheduled_at
-       LIMIT 25`,
-      [stage.id]
-    );
-
-    if (!matches.length) {
-      return replyEphemeral(interaction, { content: 'No published matches yet.' });
-    }
-
-    const select = new StringSelectMenuBuilder()
-      .setCustomId('staff:result_select')
-      .setPlaceholder('Choose a match for results')
-      .setMinValues(1)
-      .setMaxValues(1)
-      .addOptions(matches.map(m => ({
-        label: truncate(`${formatWhen(m.scheduled_at, settings.timezone)} • M${m.match_number} ${m.lobby_name}`, 100),
-        value: m.id,
-        description: 'Enter TAG,rank,kills rows'
-      })));
-
-    return replyEphemeral(interaction, {
-      content: 'Choose a match.',
-      components: [row(select)]
-    });
+    const page = id.startsWith('staff:result_page:') ? Number(id.slice('staff:result_page:'.length)) || 0 : 0;
+    return replyEphemeral(interaction, await buildStaffMatchPickerPayload(interaction.guildId, 'result', page));
   }
 
-  if (id === 's:publish_results') {
+  if (id === 's:publish_results' || id.startsWith('staff:pub_result_page:')) {
     if (!await requireStaff(interaction)) return;
-
-    const settings = await getGuildSettings(interaction.guildId);
-    const tournament = await requireTournament(interaction.guildId);
-    const stage = await requireStage(tournament.id);
-
-    const matches = await q(
-      `SELECT DISTINCT m.*
-       FROM results r
-       JOIN matches m ON m.id = r.match_id
-       WHERE r.status = 'DRAFT'
-         AND m.stage_id = $1
-       ORDER BY m.scheduled_at
-       LIMIT 25`,
-      [stage.id]
-    );
-
-    if (!matches.length) {
-      return replyEphemeral(interaction, { content: 'No draft result sets to publish.' });
-    }
-
-    const select = new StringSelectMenuBuilder()
-      .setCustomId('staff:publish_results_select')
-      .setPlaceholder('Choose a result set to publish')
-      .setMinValues(1)
-      .setMaxValues(1)
-      .addOptions(matches.map(m => ({
-        label: truncate(`${formatWhen(m.scheduled_at, settings.timezone)} • M${m.match_number} ${m.lobby_name}`, 100),
-        value: m.id,
-        description: 'Publish all draft rows for this match'
-      })));
-
-    return replyEphemeral(interaction, {
-      content: 'Choose a match whose results should become visible.',
-      components: [row(select)]
-    });
+    const page = id.startsWith('staff:pub_result_page:') ? Number(id.slice('staff:pub_result_page:'.length)) || 0 : 0;
+    return replyEphemeral(interaction, await buildStaffMatchPickerPayload(interaction.guildId, 'publish_result', page));
   }
 
   if (id === 's:audit_log') {
@@ -1116,7 +1266,42 @@ async function handleButton(interaction) {
     );
 
     return replyEphemeral(interaction, {
-      embeds: [embed('Recent Audit Log', lines.join('\n'))]
+      embeds: [embed('Recent Audit Log', lines.join('\n'))],
+      components: [row(btn('s:audit_export', 'Export Full Audit CSV', ButtonStyle.Primary))]
+    });
+  }
+
+  if (id === 's:audit_export') {
+    if (!await requireStaff(interaction)) return;
+    const entries = await q(
+      `SELECT created_at, action, entity_type, entity_id, actor_discord_id, reason
+       FROM audit_log
+       WHERE guild_id = $1
+       ORDER BY created_at DESC
+       LIMIT 500`,
+      [interaction.guildId]
+    );
+    if (!entries.length) {
+      return replyEphemeral(interaction, { content: 'Audit log is empty.' });
+    }
+    const esc = v => {
+      const s = String(v ?? '');
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const csvLines = ['created_at,action,entity_type,entity_id,actor_discord_id,reason'];
+    for (const e of entries) {
+      csvLines.push([
+        e.created_at.toISOString(),
+        e.action,
+        e.entity_type || '',
+        e.entity_id || '',
+        e.actor_discord_id || '',
+        e.reason || ''
+      ].map(esc).join(','));
+    }
+    return replyEphemeral(interaction, {
+      content: `📎 Exported **${entries.length}** audit log entries:`,
+      files: [new AttachmentBuilder(Buffer.from(csvLines.join('\n'), 'utf8'), { name: 'audit-log.csv' })]
     });
   }
 
@@ -1489,6 +1674,63 @@ async function handleButton(interaction) {
     return replyEphemeral(interaction, await lobbyCardPayload(matchId, interaction.user.id));
   }
 
+  if (id.startsWith('match:checkin:')) {
+    const matchId = id.slice('match:checkin:'.length);
+
+    await tx(async c => {
+      const matchRes = await c.query(
+        `SELECT m.*, s.status AS stage_status, tr.guild_id
+         FROM matches m
+         JOIN stages s ON s.id = m.stage_id
+         JOIN tournaments tr ON tr.id = m.tournament_id
+         WHERE m.id = $1`,
+        [matchId]
+      );
+      const match = matchRes.rows[0];
+      if (!match) throw userError('That match no longer exists.');
+      if (match.status !== 'PUBLISHED' || match.stage_status !== 'ACTIVE') {
+        throw userError('Check-in is only open for active published matches.');
+      }
+
+      const team = await getTeamForUser(match.tournament_id, interaction.user.id, c);
+      if (!team) throw userError('You are not on a team for this tournament.');
+
+      const elimRes = await c.query(
+        `SELECT 1 FROM qualifications
+         WHERE tournament_id = $1 AND team_id = $2 AND status = 'ELIMINATED' LIMIT 1`,
+        [match.tournament_id, team.id]
+      );
+      if (elimRes.rows.length) {
+        throw userError('Eliminated teams cannot check in.');
+      }
+
+      const upd = await c.query(
+        `UPDATE match_teams
+         SET check_in_status = 'CHECKED_IN'
+         WHERE match_id = $1 AND team_id = $2
+         RETURNING *`,
+        [matchId, team.id]
+      );
+      if (!upd.rows.length) {
+        throw userError('Your team is not assigned to this lobby.');
+      }
+
+      await audit(
+        {
+          guildId: match.guild_id,
+          actorId: interaction.user.id,
+          action: 'MATCH_TEAM_CHECKED_IN',
+          entityType: 'match',
+          entityId: matchId,
+          after: { teamId: team.id, tag: team.tag }
+        },
+        c
+      );
+    });
+
+    return replyEphemeral(interaction, await lobbyCardPayload(matchId, interaction.user.id));
+  }
+
   return replyEphemeral(interaction, { content: 'Unknown button action.' });
 }
 
@@ -1562,7 +1804,15 @@ async function handleStringSelect(interaction) {
     return interaction.showModal(modal);
   }
 
-  /* Remaining string selects can defer. */
+  /* Remaining string selects can defer (bulk verify updates in place). */
+  if (id === 'staff:verify_bulk_approve' || id === 'staff:verify_bulk_reject') {
+    await deferInPlace(interaction);
+    if (!await requireStaff(interaction)) return;
+    const approved = id === 'staff:verify_bulk_approve';
+    await applyBulkVerification(interaction, interaction.values, approved);
+    return replyEphemeral(interaction, await buildVerificationQueuePayload(interaction.guildId, 0));
+  }
+
   await deferEphemeral(interaction);
 
   if (id === 'staff:verify_action') {
@@ -2263,6 +2513,10 @@ async function handleModal(interaction) {
       }
 
       const createdMatches = [];
+      const maps = String(settings.mapRotation || 'Erangel,Miramar,Sanhok,Erangel')
+        .split(',')
+        .map(m => m.trim())
+        .filter(Boolean);
 
       if (mode === 'FIXED') {
         const ordered = seededOrder(eligibleTeams, `${stage.id}:${normalizedDayDate}`);
@@ -2270,6 +2524,7 @@ async function handleModal(interaction) {
 
         for (let mNum = 1; mNum <= matchesPerDay; mNum += 1) {
           const scheduledAt = startDt.plus({ minutes: (mNum - 1) * 45 }).toUTC().toJSDate();
+          const mapNote = maps.length ? `Map: ${maps[(mNum - 1) % maps.length]}` : null;
 
           for (let gIdx = 0; gIdx < groups.length; gIdx += 1) {
             const lobbyName = lobbyLabelForIndex(gIdx);
@@ -2278,9 +2533,9 @@ async function handleModal(interaction) {
 
             await c.query(
               `INSERT INTO matches (
-                 id, stage_id, tournament_id, day_date, match_number, lobby_name, scheduled_at, status
-               ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'DRAFT')`,
-              [matchId, stage.id, tournament.id, normalizedDayDate, mNum, lobbyName, scheduledAt]
+                 id, stage_id, tournament_id, day_date, match_number, lobby_name, scheduled_at, status, notes
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'DRAFT', $8)`,
+              [matchId, stage.id, tournament.id, normalizedDayDate, mNum, lobbyName, scheduledAt, mapNote]
             );
 
             for (let slotIdx = 0; slotIdx < groupTeams.length; slotIdx += 1) {
@@ -2305,6 +2560,7 @@ async function handleModal(interaction) {
           const ordered = seededOrder(eligibleTeams, `${stage.id}:${normalizedDayDate}:M${mNum}`);
           const groups = chunk(ordered, teamsPerMatch);
           const scheduledAt = startDt.plus({ minutes: (mNum - 1) * 45 }).toUTC().toJSDate();
+          const mapNote = maps.length ? `Map: ${maps[(mNum - 1) % maps.length]}` : null;
 
           for (let gIdx = 0; gIdx < groups.length; gIdx += 1) {
             const lobbyName = lobbyLabelForIndex(gIdx);
@@ -2313,9 +2569,9 @@ async function handleModal(interaction) {
 
             await c.query(
               `INSERT INTO matches (
-                 id, stage_id, tournament_id, day_date, match_number, lobby_name, scheduled_at, status
-               ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'DRAFT')`,
-              [matchId, stage.id, tournament.id, normalizedDayDate, mNum, lobbyName, scheduledAt]
+                 id, stage_id, tournament_id, day_date, match_number, lobby_name, scheduled_at, status, notes
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'DRAFT', $8)`,
+              [matchId, stage.id, tournament.id, normalizedDayDate, mNum, lobbyName, scheduledAt, mapNote]
             );
 
             for (let slotIdx = 0; slotIdx < groupTeams.length; slotIdx += 1) {
@@ -2788,8 +3044,13 @@ client.on(Events.InteractionCreate, async interaction => {
 
 const app = express();
 
-app.get('/health', (_req, res) => {
-  res.json({ ok: true });
+app.get('/health', async (_req, res) => {
+  try {
+    await q('SELECT 1');
+    return res.json({ ok: true, db: 'up', botReady: client.isReady() });
+  } catch (error) {
+    return res.status(503).json({ ok: false, db: 'down', error: error.message });
+  }
 });
 
 app.post('/webhooks/forms', express.raw({ type: '*/*' }), async (req, res) => {

@@ -1,0 +1,107 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  chunk,
+  formatNames,
+  intField,
+  isStaffWithSettings,
+  lobbyLabelForIndex,
+  parseDateTime,
+  parseResultCsv,
+  seededOrder
+} from '../src/shared.js';
+import { buildPlayerGuidePayload, buildStaffGuidePayload } from '../src/ui/panels.js';
+import { buildPublicChampionBoard } from '../src/ui/brackets.js';
+
+test('formatNames applies TAG_IGN (32-char Discord cap) and IGN policies', () => {
+  const tagIgn = formatNames('NXG', 'VeryLongPlayerInGameName1234567890', 'TAG_IGN');
+  assert.equal(tagIgn.discordNickname.length, 32);
+  assert.equal(tagIgn.discordNickname.startsWith('[NXG] '), true);
+  assert.equal(tagIgn.expectedMatchName, tagIgn.discordNickname);
+
+  const ignOnly = formatNames('NXG', 'Mortal', 'IGN');
+  assert.equal(ignOnly.discordNickname, 'Mortal');
+  assert.equal(ignOnly.expectedMatchName, 'Mortal');
+});
+
+test('parseResultCsv computes placement + kill points and rejects invalid rows', () => {
+  const teamByTag = new Map([
+    ['NXG', 'team_1'],
+    ['SOUL', 'team_2'],
+    ['GODL', 'team_3']
+  ]);
+
+  const rows = parseResultCsv('nxg,1,10\nSOUL,2,5\nGODL,3,0', teamByTag, {
+    placementPoints: [10, 6, 5],
+    killPointsPerKill: 2
+  });
+
+  assert.equal(rows.length, 3);
+  assert.deepEqual(
+    rows.map(r => [r.tag, r.placementPoints, r.killPoints, r.totalPoints]),
+    [
+      ['NXG', 10, 20, 30],
+      ['SOUL', 6, 10, 16],
+      ['GODL', 5, 0, 5]
+    ]
+  );
+
+  assert.throws(() => parseResultCsv('NXG,1,5\nSOUL,1,2\nGODL,3,1', teamByTag), /duplicate rank/i);
+  assert.throws(() => parseResultCsv('NXG,1,5\nSOUL,2,2', teamByTag), /Expected 3 result rows/i);
+  assert.throws(() => parseResultCsv('FAKE,1,5\nSOUL,2,2\nGODL,3,1', teamByTag), /unknown team tag/i);
+});
+
+test('seededOrder is deterministic for a given seed and preserves all teams', () => {
+  const teams = [{ id: 't1' }, { id: 't2' }, { id: 't3' }, { id: 't4' }];
+  const a = seededOrder(teams, 'stage1:2026-12-12:M1').map(t => t.id);
+  const b = seededOrder(teams, 'stage1:2026-12-12:M1').map(t => t.id);
+  assert.deepEqual(a, b);
+  assert.deepEqual([...a].sort(), ['t1', 't2', 't3', 't4']);
+});
+
+test('lobbyLabelForIndex and chunk map 40+ teams into 20-team lobbies', () => {
+  assert.equal(lobbyLabelForIndex(0), 'A');
+  assert.equal(lobbyLabelForIndex(25), 'Z');
+  assert.equal(lobbyLabelForIndex(26), 'AA');
+  const groups = chunk(Array.from({ length: 45 }, (_, i) => i), 20);
+  assert.equal(groups.length, 3);
+  assert.deepEqual(groups.map(g => g.length), [20, 20, 5]);
+});
+
+test('intField and parseDateTime validate inputs strictly', () => {
+  assert.equal(intField('20', 'Teams per match', 1, 25), 20);
+  assert.throws(() => intField('0', 'Teams per match', 1, 25), /between 1 and 25/);
+  const dt = parseDateTime('2026-12-15', '19:30', 'Asia/Kolkata');
+  assert.equal(dt.isValid, true);
+  assert.equal(dt.toISODate(), '2026-12-15');
+  assert.throws(() => parseDateTime('15-12-2026', '99:99', 'Asia/Kolkata'), /YYYY-MM-DD/);
+});
+
+test('isStaffWithSettings honors dynamic guild staffRoleId and ManageGuild', () => {
+  const modInteraction = {
+    member: { roles: ['role_mod'] },
+    memberPermissions: { has: () => false }
+  };
+  assert.equal(isStaffWithSettings(modInteraction, { staffRoleId: 'role_mod' }), true);
+  assert.equal(isStaffWithSettings(modInteraction, { staffRoleId: 'role_other' }), false);
+});
+
+test('Staff/Player guides and Champion Podium build valid Discord payloads', () => {
+  const page1 = buildStaffGuidePayload(1);
+  const page5 = buildStaffGuidePayload(5);
+  assert.equal(page1.embeds.length, 1);
+  assert.equal(page1.components[0].components[0].data.disabled, true);
+  assert.equal(page5.components[0].components[1].data.disabled, true);
+  assert.equal(buildPlayerGuidePayload().embeds.length, 1);
+
+  const podium = buildPublicChampionBoard(
+    { name: 'Winter Cup' },
+    { name: 'Finals' },
+    [
+      { tag: 'NXG', name: 'NexGen', cumulative_points: 65, placement_points: 35, total_kills: 30 },
+      { tag: 'SOUL', name: 'Soul', cumulative_points: 58, placement_points: 28, total_kills: 30 }
+    ]
+  );
+  assert.equal(podium.components.length, 1);
+});

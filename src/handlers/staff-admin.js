@@ -27,11 +27,17 @@ import {
   requireStage,
   requireTournament,
   row,
+  standingsRows,
   text,
   truncate,
   userError
 } from '../shared.js';
-import { buildBracketsOverview, postPublicBoard } from '../ui/brackets.js';
+import {
+  buildBracketsOverview,
+  buildPublicChampionBoard,
+  buildStageCsvAttachments,
+  postPublicBoard
+} from '../ui/brackets.js';
 import {
   buildMemberPanelPayload,
   buildPlayerGuidePayload,
@@ -85,7 +91,8 @@ async function buildSettingsPayload(guildId) {
       value: [
         `Timezone: \`${s.timezone}\` • Nickname Policy: \`${s.nicknamePolicy}\``,
         `Team Size: **${s.teamSize}** + **${s.maxSubs}** sub(s) • Teams/Match: **${s.teamsPerMatch}** • Matches/Day: **${s.matchesPerDay}**`,
-        `Kill Points: **${s.killPointsPerKill}**/kill • Placement: \`${s.placementPoints.join(',')}\``
+        `Kill Points: **${s.killPointsPerKill}**/kill • Placement: \`${s.placementPoints.join(',')}\``,
+        `Map Rotation: \`${s.mapRotation}\``
       ].join('\n'),
       inline: false
     }
@@ -229,6 +236,7 @@ async function buildAdminMatchPayload(matchId, timezone) {
   const match = await one(
     `SELECT m.*, s.name AS stage_name,
             (SELECT COUNT(*)::int FROM match_teams mt WHERE mt.match_id = m.id) AS team_count,
+            (SELECT COUNT(*)::int FROM match_teams mt WHERE mt.match_id = m.id AND mt.check_in_status = 'CHECKED_IN') AS checked_in_count,
             (SELECT COUNT(*)::int FROM results r WHERE r.match_id = m.id AND r.status = 'PUBLISHED') AS pub_results
      FROM matches m
      JOIN stages s ON s.id = m.stage_id
@@ -237,16 +245,32 @@ async function buildAdminMatchPayload(matchId, timezone) {
   );
   if (!match) throw userError('That match no longer exists.');
 
+  const slotted = await q(
+    `SELECT mt.slot, mt.check_in_status, t.tag
+     FROM match_teams mt
+     JOIN teams t ON t.id = mt.team_id
+     WHERE mt.match_id = $1
+     ORDER BY mt.slot`,
+    [matchId]
+  );
+
+  const checkInList = slotted.length
+    ? slotted.map(s => `${s.check_in_status === 'CHECKED_IN' ? '✅' : '⏳'} ${s.slot}. [${s.tag}]`).join(' • ')
+    : '_No teams assigned_';
+
   const info = embed(
     `Edit Match — M${match.match_number} Lobby ${match.lobby_name}`,
     [
       `Stage: **${match.stage_name}** • Status: **${match.status}**`,
       `When: ${formatWhen(match.scheduled_at, timezone)}`,
-      `Assigned Teams: **${match.team_count}** • Published Results: **${match.pub_results}**`,
-      `Room ID: ${match.room_id ? `\`${match.room_id}\`` : '_Not set_'}`
+      `Assigned Teams: **${match.team_count}** • Checked In: **${match.checked_in_count}/${match.team_count}** • Published Results: **${match.pub_results}**`,
+      `Room ID: ${match.room_id ? `\`${match.room_id}\`` : '_Not set_'}${match.notes ? ` • ${match.notes}` : ''}`
     ].join('\n'),
     0xf0b232
-  );
+  ).addFields({
+    name: 'Team Check-In Status',
+    value: truncate(checkInList, 1024)
+  });
 
   return {
     embeds: [info],
@@ -257,6 +281,131 @@ async function buildAdminMatchPayload(matchId, timezone) {
         btn('s:edit_matches', '← Back to Matches')
       )
     ]
+  };
+}
+
+async function buildAdminTeamsPagePayload(guildId, page = 0) {
+  const tournament = await requireTournament(guildId);
+  const pageSize = 25;
+  const countRow = await one('SELECT COUNT(*)::int AS cnt FROM teams WHERE tournament_id = $1', [tournament.id]);
+  const total = countRow?.cnt || 0;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.max(0, Math.min(totalPages - 1, page));
+
+  const teams = await q(
+    `SELECT t.*, COUNT(tm.discord_user_id)::int AS member_count
+     FROM teams t
+     LEFT JOIN team_members tm ON tm.team_id = t.id
+     WHERE t.tournament_id = $1
+     GROUP BY t.id
+     ORDER BY t.roster_locked DESC, t.created_at DESC
+     LIMIT $2 OFFSET $3`,
+    [tournament.id, pageSize, safePage * pageSize]
+  );
+
+  const components = [];
+  if (teams.length) {
+    components.push(
+      row(
+        new StringSelectMenuBuilder()
+          .setCustomId('admin:team_select')
+          .setPlaceholder(`Choose a team (Page ${safePage + 1}/${totalPages})`)
+          .setMinValues(1)
+          .setMaxValues(1)
+          .addOptions(
+            teams.map(t => ({
+              label: truncate(`[${t.tag}] ${t.name} (${t.roster_locked ? 'LOCKED' : 'DRAFT'})`, 100),
+              value: t.id,
+              description: `${t.member_count} member(s)`
+            }))
+          )
+      )
+    );
+  }
+
+  const navBtns = [
+    btn('admin:team_search_modal', 'Find Team by Tag', ButtonStyle.Primary),
+    btn('admin:verify_override_modal', 'Override Verification')
+  ];
+  if (totalPages > 1) {
+    navBtns.push(
+      btn(`admin:teams_page:${safePage - 1}`, '← Prev', ButtonStyle.Secondary, safePage <= 0),
+      btn(`admin:teams_page:${safePage + 1}`, 'Next →', ButtonStyle.Secondary, safePage >= totalPages - 1)
+    );
+  }
+  components.push(row(...navBtns));
+
+  return {
+    embeds: [
+      embed(
+        `Team & Roster Manager — ${tournament.name}`,
+        total
+          ? `Showing page **${safePage + 1}/${totalPages}** (**${total}** total teams). Pick one below or search by tag.`
+          : 'No teams registered yet. You can still override a player verification below.',
+        0xf0b232
+      )
+    ],
+    components
+  };
+}
+
+async function buildAdminMatchesPagePayload(guildId, page = 0) {
+  const settings = await getGuildSettings(guildId);
+  const tournament = await requireTournament(guildId);
+  const stage = await requireStage(tournament.id);
+  const pageSize = 25;
+
+  const countRow = await one('SELECT COUNT(*)::int AS cnt FROM matches WHERE stage_id = $1', [stage.id]);
+  const total = countRow?.cnt || 0;
+  if (!total) {
+    return { content: 'No matches created in the active stage yet.', embeds: [], components: [] };
+  }
+
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.max(0, Math.min(totalPages - 1, page));
+  const matches = await q(
+    `SELECT * FROM matches
+     WHERE stage_id = $1
+     ORDER BY day_date, match_number, lobby_name
+     LIMIT $2 OFFSET $3`,
+    [stage.id, pageSize, safePage * pageSize]
+  );
+
+  const components = [
+    row(
+      new StringSelectMenuBuilder()
+        .setCustomId('admin:match_select')
+        .setPlaceholder(`Choose a match (Page ${safePage + 1}/${totalPages})`)
+        .setMinValues(1)
+        .setMaxValues(1)
+        .addOptions(
+          matches.map(m => ({
+            label: truncate(`M${m.match_number} Lobby ${m.lobby_name} (${m.status})`, 100),
+            value: m.id,
+            description: truncate(formatWhen(m.scheduled_at, settings.timezone), 100)
+          }))
+        )
+    )
+  ];
+
+  if (totalPages > 1) {
+    components.push(
+      row(
+        btn(`admin:matches_page:${safePage - 1}`, '← Prev', ButtonStyle.Secondary, safePage <= 0),
+        btn(`admin:matches_page:${safePage + 1}`, 'Next →', ButtonStyle.Secondary, safePage >= totalPages - 1)
+      )
+    );
+  }
+
+  return {
+    embeds: [
+      embed(
+        `Edit Matches — ${stage.name}`,
+        `Page **${safePage + 1}/${totalPages}** (**${total}** matches). Select a match to reschedule, delete, or check team check-ins.`,
+        0xf0b232
+      )
+    ],
+    components
   };
 }
 
@@ -291,7 +440,7 @@ export async function handleStaffAdminButton(interaction, client) {
   if (id === 'settings:scoring_modal') {
     if (!await requireAdmin(interaction)) return true;
     const s = await getGuildSettings(interaction.guildId);
-    const modal = makeModal('modal:settings_scoring', 'Edit Scoring Rules', [
+    const modal = makeModal('modal:settings_scoring', 'Edit Scoring & Maps', [
       row(text('kill_points', 'Points per kill', TextInputStyle.Short, {
         value: s.killPointsPerKill,
         maxLength: 3
@@ -299,6 +448,23 @@ export async function handleStaffAdminButton(interaction, client) {
       row(text('placement_points', 'Placement points CSV (Rank 1..20)', TextInputStyle.Paragraph, {
         value: s.placementPoints.join(','),
         maxLength: 250
+      })),
+      row(text('map_rotation', 'Map rotation CSV (M1, M2, M3...)', TextInputStyle.Short, {
+        value: s.mapRotation,
+        maxLength: 150
+      }))
+    ]);
+    await interaction.showModal(modal);
+    return true;
+  }
+
+  if (id === 's:finish_tournament') {
+    if (!await requireAdmin(interaction)) return true;
+    const tournament = await requireTournament(interaction.guildId);
+    const modal = makeModal('modal:finish_tournament', 'Finish Tournament & Crown Winner', [
+      row(text('confirm', `Type FINISH to close ${truncate(tournament.name, 20)}`, TextInputStyle.Short, {
+        maxLength: 10,
+        placeholder: 'FINISH'
       }))
     ]);
     await interaction.showModal(modal);
@@ -360,7 +526,11 @@ export async function handleStaffAdminButton(interaction, client) {
     'panel:post:',
     'settings:roles_page:',
     'brackets:post_public:',
+    'brackets:export_csv:',
     'brackets:refresh_staff:',
+    'brackets:page:',
+    'admin:teams_page:',
+    'admin:matches_page:',
     'admin:team_unlock:',
     'admin:team_remove_prompt:',
     'admin:team_disband_prompt:',
@@ -381,6 +551,9 @@ export async function handleStaffAdminButton(interaction, client) {
     'panel:post:',
     'settings:roles_page:',
     'brackets:refresh_staff:',
+    'brackets:page:',
+    'admin:teams_page:',
+    'admin:matches_page:',
     'admin:team_unlock:',
     'admin:team_remove_prompt:',
     'admin:team_disband_prompt:',
@@ -478,6 +651,34 @@ export async function handleStaffAdminButton(interaction, client) {
     return true;
   }
 
+  if (id.startsWith('brackets:page:')) {
+    const [, , mode, stageId, pageRaw] = id.split(':');
+    const staffView = mode === 'staff';
+    if (staffView && !await requireStaff(interaction)) return true;
+    const payload = await buildBracketsOverview(interaction.guildId, interaction.user.id, {
+      stageId,
+      staffView,
+      page: Number(pageRaw) || 0
+    });
+    await replyEphemeral(interaction, payload);
+    return true;
+  }
+
+  if (id.startsWith('brackets:export_csv:')) {
+    if (!await requireStaff(interaction)) return true;
+    const stageId = id.slice('brackets:export_csv:'.length);
+    const files = await buildStageCsvAttachments(interaction.guildId, stageId);
+    if (!files.length) {
+      await replyEphemeral(interaction, { content: 'No stage data available to export.' });
+      return true;
+    }
+    await replyEphemeral(interaction, {
+      content: '📎 Exported stage lobbies & standings CSV files:',
+      files
+    });
+    return true;
+  }
+
   if (id.startsWith('brackets:post_public:')) {
     if (!await requireStaff(interaction)) return true;
     const stageId = id.slice('brackets:post_public:'.length);
@@ -557,59 +758,10 @@ export async function handleStaffAdminButton(interaction, client) {
     return true;
   }
 
-  if (id === 's:manage_teams') {
+  if (id === 's:manage_teams' || id.startsWith('admin:teams_page:')) {
     if (!await requireAdmin(interaction)) return true;
-    const tournament = await requireTournament(interaction.guildId);
-    const teams = await q(
-      `SELECT t.*, COUNT(tm.discord_user_id)::int AS member_count
-       FROM teams t
-       LEFT JOIN team_members tm ON tm.team_id = t.id
-       WHERE t.tournament_id = $1
-       GROUP BY t.id
-       ORDER BY t.roster_locked DESC, t.created_at DESC
-       LIMIT 25`,
-      [tournament.id]
-    );
-
-    const components = [];
-    if (teams.length) {
-      components.push(
-        row(
-          new StringSelectMenuBuilder()
-            .setCustomId('admin:team_select')
-            .setPlaceholder('Choose a team to inspect or manage')
-            .setMinValues(1)
-            .setMaxValues(1)
-            .addOptions(
-              teams.map(t => ({
-                label: truncate(`[${t.tag}] ${t.name} (${t.roster_locked ? 'LOCKED' : 'DRAFT'})`, 100),
-                value: t.id,
-                description: `${t.member_count} member(s)`
-              }))
-            )
-        )
-      );
-    }
-
-    components.push(
-      row(
-        btn('admin:team_search_modal', 'Find Team by Tag', ButtonStyle.Primary),
-        btn('admin:verify_override_modal', 'Override Player Verification')
-      )
-    );
-
-    await replyEphemeral(interaction, {
-      embeds: [
-        embed(
-          `Team & Roster Manager — ${tournament.name}`,
-          teams.length
-            ? `Showing **${teams.length}** team(s). Pick one below or search by tag.`
-            : 'No teams registered yet. You can still override a player verification below.',
-          0xf0b232
-        )
-      ],
-      components
-    });
+    const page = id.startsWith('admin:teams_page:') ? Number(id.slice('admin:teams_page:'.length)) || 0 : 0;
+    await replyEphemeral(interaction, await buildAdminTeamsPagePayload(interaction.guildId, page));
     return true;
   }
 
@@ -743,44 +895,10 @@ export async function handleStaffAdminButton(interaction, client) {
     return true;
   }
 
-  if (id === 's:edit_matches') {
+  if (id === 's:edit_matches' || id.startsWith('admin:matches_page:')) {
     if (!await requireAdmin(interaction)) return true;
-    const settings = await getGuildSettings(interaction.guildId);
-    const tournament = await requireTournament(interaction.guildId);
-    const stage = await requireStage(tournament.id);
-
-    const matches = await q(
-      `SELECT * FROM matches
-       WHERE stage_id = $1
-       ORDER BY day_date, match_number, lobby_name
-       LIMIT 25`,
-      [stage.id]
-    );
-
-    if (!matches.length) {
-      await replyEphemeral(interaction, { content: 'No matches created in the active stage yet.' });
-      return true;
-    }
-
-    await replyEphemeral(interaction, {
-      embeds: [embed(`Edit Matches — ${stage.name}`, 'Select a match to reschedule or delete.', 0xf0b232)],
-      components: [
-        row(
-          new StringSelectMenuBuilder()
-            .setCustomId('admin:match_select')
-            .setPlaceholder('Choose a match')
-            .setMinValues(1)
-            .setMaxValues(1)
-            .addOptions(
-              matches.map(m => ({
-                label: truncate(`M${m.match_number} Lobby ${m.lobby_name} (${m.status})`, 100),
-                value: m.id,
-                description: truncate(formatWhen(m.scheduled_at, settings.timezone), 100)
-              }))
-            )
-        )
-      ]
-    });
+    const page = id.startsWith('admin:matches_page:') ? Number(id.slice('admin:matches_page:'.length)) || 0 : 0;
+    await replyEphemeral(interaction, await buildAdminMatchesPagePayload(interaction.guildId, page));
     return true;
   }
 
@@ -1045,7 +1163,8 @@ export async function handleStaffAdminModal(interaction, client) {
     'modal:settings_rules',
     'modal:settings_scoring',
     'modal:admin_team_search',
-    'modal:admin_verify_override'
+    'modal:admin_verify_override',
+    'modal:finish_tournament'
   ];
   const handledPrefixes = [
     'modal:match_reschedule:',
@@ -1096,13 +1215,100 @@ export async function handleStaffAdminModal(interaction, client) {
     if (!rawPts.length || rawPts.length > 25 || rawPts.some(n => !Number.isFinite(n) || n < 0)) {
       throw userError('Placement points must be a comma-separated list of non-negative integers (up to 25 ranks).');
     }
+    const mapRotation = interaction.fields.getTextInputValue('map_rotation')
+      .split(',')
+      .map(m => m.trim())
+      .filter(Boolean)
+      .join(',');
+    if (!mapRotation) {
+      throw userError('Map rotation must include at least one map name, e.g. Erangel,Miramar,Sanhok.');
+    }
 
     await upsertGuildSettings(
       interaction.guildId,
-      { killPointsPerKill, placementPoints: rawPts },
+      { killPointsPerKill, placementPoints: rawPts, mapRotation },
       interaction.user.id
     );
     await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
+    return true;
+  }
+
+  if (id === 'modal:finish_tournament') {
+    if (!await requireAdmin(interaction)) return true;
+    const confirm = interaction.fields.getTextInputValue('confirm').trim().toUpperCase();
+    if (confirm !== 'FINISH') {
+      throw userError('Type FINISH in the confirmation box to complete the tournament.');
+    }
+
+    const settings = await getGuildSettings(interaction.guildId);
+    const finished = await tx(async c => {
+      const trRes = await c.query(
+        `SELECT * FROM tournaments
+         WHERE guild_id = $1 AND status = 'ACTIVE'
+         ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+        [interaction.guildId]
+      );
+      const tournament = trRes.rows[0];
+      if (!tournament) throw userError('No active tournament to finish.');
+
+      const stRes = await c.query(
+        `SELECT * FROM stages
+         WHERE tournament_id = $1
+         ORDER BY round_number DESC LIMIT 1`,
+        [tournament.id]
+      );
+      const finalStage = stRes.rows[0] || null;
+      const finalStandings = finalStage
+        ? await standingsRows(finalStage.id, tournament.id, c, finalStage.round_number)
+        : [];
+
+      await c.query(
+        `UPDATE stages SET status = 'COMPLETED' WHERE tournament_id = $1 AND status = 'ACTIVE'`,
+        [tournament.id]
+      );
+      await c.query(
+        `UPDATE tournaments SET status = 'COMPLETED' WHERE id = $1`,
+        [tournament.id]
+      );
+
+      await audit(
+        {
+          guildId: interaction.guildId,
+          actorId: interaction.user.id,
+          action: 'TOURNAMENT_COMPLETED',
+          entityType: 'tournament',
+          entityId: tournament.id,
+          after: {
+            winner: finalStandings[0] ? `[${finalStandings[0].tag}] ${finalStandings[0].name}` : null,
+            top3: finalStandings.slice(0, 3).map(r => r.tag)
+          }
+        },
+        c
+      );
+
+      return { tournament, finalStage, finalStandings };
+    });
+
+    if (settings.autoAnnounce && settings.publicChannelId) {
+      const channel = await client.channels.fetch(settings.publicChannelId).catch(() => null);
+      if (channel?.isTextBased()) {
+        await channel.send(buildPublicChampionBoard(finished.tournament, finished.finalStage, finished.finalStandings)).catch(() => {});
+      }
+    }
+    await refreshPanels(client, interaction.guildId);
+
+    const championText = finished.finalStandings[0]
+      ? `Champion: **[${finished.finalStandings[0].tag}] ${finished.finalStandings[0].name}** (${finished.finalStandings[0].cumulative_points} pts)`
+      : 'No final standings recorded.';
+    await replyEphemeral(interaction, {
+      embeds: [
+        embed(
+          `Tournament Finished — ${finished.tournament.name}`,
+          `Marked **COMPLETED** and refreshed panels.\n${championText}`,
+          0x23a55a
+        )
+      ]
+    });
     return true;
   }
 

@@ -229,6 +229,7 @@ CREATE TABLE IF NOT EXISTS guild_settings (
   nickname_policy TEXT,
   placement_points JSONB,
   kill_points_per_kill INTEGER,
+  map_rotation TEXT,
   panel_member_channel_id TEXT,
   panel_member_message_id TEXT,
   panel_staff_channel_id TEXT,
@@ -236,3 +237,5 @@ CREATE TABLE IF NOT EXISTS guild_settings (
   updated_by TEXT,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS map_rotation TEXT;

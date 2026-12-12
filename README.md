@@ -12,6 +12,9 @@ Players verify their BGMI UID/IGN, form and lock rosters, view schedules and pri
 - **In-Discord Bot Settings (`guild_settings`):** Admins (`Manage Server`) configure Staff/Public channels, Discord roles, scoring points, timezone, and roster defaults directly inside Discord without touching `.env`.
 - **Two-Tier Mod vs Admin Controls:** Mods (`STAFF_ROLE_ID`) handle queues, schedules, credentials, draft/publish results, and public boards; Admins (`Manage Server`) also manage Settings, Team/Roster overrides (Unlock/Remove/Disband/Verify Override), Schedule/Result amendments, and Bracket Advancement.
 - **Full Stage & Lobby Brackets + Auto-Broadcasts:** Both players and staff can inspect stages, lobbies, slotted teams, and qualification outcomes; staff can post or auto-publish Schedule, Standings, and Brackets boards to a public channel.
+- **Bulk Verification & Large-Tournament Paging:** Multi-select and page-level **Approve All / Reject All** in `Verify Queue`, plus `← Prev / Next →` pagination across Teams, Matches, Credentials, Results, and Brackets (supports 40–100+ teams cleanly).
+- **Match Check-In & Map Rotation:** Players click **Check In Ready** on their Lobby Card (`match_teams.check_in_status`); staff view live ready counts (`✅ X/Y ready`) in **Brackets** and **Edit Matches**. Configurable map rotation (`Erangel,Miramar,Sanhok,Erangel`) tags matches automatically.
+- **CSV Exports & Tournament Finale:** Download stage lobbies, standings, and audit logs as `.csv` attachments right inside Discord (`Export CSV`), and crown champions with **Finish Event** (`🥇🥈🥉` public podium).
 - **In-Discord Registration & Verification:** Players submit BGMI UID + exact IGN via modal (`Verify BGMI ID`); staff approve or reject in `Verification Queue`, triggering automatic `Verified` role sync.
 - **Team & Roster Locking:** Verified captains create teams, invite verified teammates, and lock rosters (`roster_snapshots`) with deterministic nickname formatting (`[TAG] IGN` or `IGN`) and automatic `TEAM | <TAG>` role creation.
 - **Automated Lobby Generation (`FIXED` & `SPLIT`):** Generates match days for eligible locked teams (chunked by `TEAMS_PER_MATCH`, default 20) as `DRAFT` matches until published.
@@ -113,6 +116,13 @@ curl.exe -fsS http://localhost:3000/health
 docker compose logs -f bot
 ```
 
+### Testing Solo with Demo Teams & Unit Tests
+```powershell
+npm test
+docker compose exec bot npm run seed:demo   # Seeds 40 locked [DM01]..[DM40] teams into active tournament
+docker compose exec bot npm run seed:clean  # Removes all demo teams when finished
+```
+
 Then run `/panel` in your Discord member channel and follow [TEST_CHECKLIST.md](./TEST_CHECKLIST.md) to test every feature end-to-end.
 
 ---
@@ -155,12 +165,15 @@ Because `src/index.js` maintains a persistent **Discord Gateway WebSocket** conn
 │   ├── settings.js            # Per-guild live settings merged over .env defaults
 │   ├── shared.js              # Shared helpers, DB lookups, permissions & CSV scoring
 │   ├── migrate.js             # Executes schema.sql against PostgreSQL
-│   ├── deploy-commands.js     # Registers /panel guild slash command
+│   ├── deploy-commands.js     # Registers /panel and /guide guild slash commands
+│   ├── seed-demo.js           # Optional CLI helper to seed/clean [DMxx] test teams
 │   ├── ui/
 │   │   ├── panels.js          # Components v2 Member/Staff panels, live refresh & guides
-│   │   └── brackets.js        # Stage/lobby brackets viewer & public channel boards
+│   │   └── brackets.js        # Stage/lobby brackets viewer, CSV exports & public boards
 │   └── handlers/
 │       └── staff-admin.js     # Bot Settings, Team Manager, Match/Result Overrides & Public Post
+├── tests/
+│   └── core.test.js           # Built-in node --test unit test suite
 ├── docs/
 │   ├── WORKFLOW.md            # Detailed Mermaid workflow & ER diagrams
 │   ├── staff-guide.html       # Animated offline How-To Guide & CSV tester for staff

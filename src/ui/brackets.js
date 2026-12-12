@@ -1,4 +1,5 @@
 import {
+  AttachmentBuilder,
   ButtonStyle,
   ContainerBuilder,
   MessageFlags,
@@ -35,7 +36,7 @@ async function loadStageLobbies(stageId, includeDraft) {
 
   const matchIds = matches.map(m => m.id);
   const assignments = await q(
-    `SELECT mt.match_id, mt.slot, t.id AS team_id, t.tag, t.name
+    `SELECT mt.match_id, mt.slot, mt.check_in_status, t.id AS team_id, t.tag, t.name
      FROM match_teams mt
      JOIN teams t ON t.id = mt.team_id
      WHERE mt.match_id = ANY($1::text[])
@@ -55,38 +56,47 @@ async function loadStageLobbies(stageId, includeDraft) {
   }));
 }
 
-function formatLobbySummary(lobbies, timezone, includeStaffMeta) {
+function formatLobbySummary(lobbies, timezone, includeStaffMeta, page = 0, pageSize = 5) {
   if (!lobbies.length) {
     return includeStaffMeta
-      ? 'No matches generated for this stage yet. Click **Generate Day Plan** to build lobbies.'
+      ? 'No matches generated for this stage yet. Click **Plan Lobbies** to build lobbies.'
       : 'No published lobbies for this stage yet.';
   }
 
+  const totalPages = Math.max(1, Math.ceil(lobbies.length / pageSize));
+  const safePage = Math.max(0, Math.min(totalPages - 1, page));
+  const slice = lobbies.slice(safePage * pageSize, (safePage + 1) * pageSize);
+
   const lines = [];
-  for (const m of lobbies.slice(0, 8)) {
+  for (const m of slice) {
     const teamTags = m.teams.map(t => `\`${t.slot}.\` [${t.tag}] ${t.name}`);
+    const checkedInCount = m.teams.filter(t => t.check_in_status === 'CHECKED_IN').length;
     const credTag = includeStaffMeta
       ? (m.room_id ? ' • 🔑 Room set' : ' • ⚠️ Room unset')
       : '';
+    const checkInTag = includeStaffMeta && m.teams.length
+      ? ` • ✅ ${checkedInCount}/${m.teams.length} ready`
+      : '';
     const statusTag = includeStaffMeta ? ` [${m.status}]` : '';
+    const mapTag = m.notes ? ` • ${truncate(m.notes, 30)}` : '';
     lines.push(
-      `**M${m.match_number} • Lobby ${m.lobby_name}**${statusTag}${credTag} — ${formatWhen(m.scheduled_at, timezone)} (${m.teams.length} teams)\n` +
-      (teamTags.length ? truncate(teamTags.join(' • '), 350) : '_No teams assigned_')
+      `**M${m.match_number} • Lobby ${m.lobby_name}**${statusTag}${credTag}${checkInTag}${mapTag} — ${formatWhen(m.scheduled_at, timezone)}\n` +
+      (teamTags.length ? truncate(teamTags.join(' • '), 300) : '_No teams assigned_')
     );
   }
 
-  if (lobbies.length > 8) {
-    lines.push(`…and **${lobbies.length - 8}** more lobby/match entries.`);
+  if (totalPages > 1) {
+    lines.push(`Page **${safePage + 1}/${totalPages}** (${lobbies.length} total lobbies)`);
   }
 
-  return truncate(lines.join('\n\n'), 3500);
+  return truncate(lines.join('\n\n'), 1024);
 }
 
 /**
  * Build interactive stage + lobby brackets overview for staff or players.
  */
 export async function buildBracketsOverview(guildId, viewerDiscordId, options = {}) {
-  const { stageId = null, staffView = false } = options;
+  const { stageId = null, staffView = false, page = 0 } = options;
   const settings = await getGuildSettings(guildId);
   const tournament = await requireTournament(guildId);
 
@@ -130,6 +140,15 @@ export async function buildBracketsOverview(guildId, viewerDiscordId, options = 
     )
   ]);
 
+  const lobbyPageSize = 5;
+  const rowPageSize = 15;
+  const maxPages = Math.max(
+    1,
+    Math.ceil(lobbies.length / lobbyPageSize),
+    Math.ceil(Math.max(quals.length, standings.length) / rowPageSize)
+  );
+  const safePage = Math.max(0, Math.min(maxPages - 1, page));
+
   const stageLines = stages.map(s => {
     const marker = s.id === selectedStage.id ? '👉 ' : '• ';
     return `${marker}Round ${s.round_number}: **${s.name}** (${s.status}) — ${s.qualified_count} qualified, ${s.eliminated_count} eliminated`;
@@ -143,26 +162,28 @@ export async function buildBracketsOverview(guildId, viewerDiscordId, options = 
 
   mainEmbed.addFields({
     name: `Lobbies & Teams — ${selectedStage.name}`,
-    value: truncate(formatLobbySummary(lobbies, settings.timezone, staffView), 1024)
+    value: formatLobbySummary(lobbies, settings.timezone, staffView, safePage, lobbyPageSize)
   });
 
   if (quals.length) {
-    const qualLines = quals.slice(0, 20).map(qRow => {
+    const qualSlice = quals.slice(safePage * rowPageSize, (safePage + 1) * rowPageSize);
+    const qualLines = qualSlice.map(qRow => {
       const icon = qRow.status === 'QUALIFIED' ? '✅' : '❌';
       return `${icon} **#${qRow.position ?? '—'}** [${qRow.tag}] ${qRow.name} — ${qRow.cumulative_points} pts (${qRow.total_kills} kills)`;
     });
-    if (quals.length > 20) qualLines.push(`…and ${quals.length - 20} more teams.`);
     mainEmbed.addFields({
       name: `Stage Qualification Outcome (${quals.length} teams)`,
-      value: truncate(qualLines.join('\n'), 1024)
+      value: truncate(qualLines.join('\n') || 'No entries on this page.', 1024)
     });
   } else if (standings.length) {
-    const topLines = standings.slice(0, 15).map((r, i) =>
-      `**${i + 1}.** [${r.tag}] ${r.name} — ${r.cumulative_points} pts • ${r.total_kills} kills`
+    const startIdx = safePage * rowPageSize;
+    const standSlice = standings.slice(startIdx, startIdx + rowPageSize);
+    const topLines = standSlice.map((r, i) =>
+      `**${startIdx + i + 1}.** [${r.tag}] ${r.name} — ${r.cumulative_points} pts • ${r.total_kills} kills`
     );
     mainEmbed.addFields({
       name: `Live Standings (${standings.length} eligible locked teams)`,
-      value: truncate(topLines.join('\n'), 1024)
+      value: truncate(topLines.join('\n') || 'No entries on this page.', 1024)
     });
   } else {
     mainEmbed.addFields({
@@ -218,11 +239,23 @@ export async function buildBracketsOverview(guildId, viewerDiscordId, options = 
     );
   }
 
+  if (maxPages > 1) {
+    const mode = staffView ? 'staff' : 'member';
+    components.push(
+      row(
+        btn(`brackets:page:${mode}:${selectedStage.id}:${safePage - 1}`, '← Prev Page', ButtonStyle.Secondary, safePage <= 0),
+        btn(`brackets:page:${mode}:${selectedStage.id}:${safePage + 1}`, 'Next Page →', ButtonStyle.Secondary, safePage >= maxPages - 1)
+      )
+    );
+  }
+
   if (staffView) {
     components.push(
       row(
-        btn(`brackets:post_public:${selectedStage.id}`, 'Post Brackets to Public Channel', ButtonStyle.Success),
-        btn(`brackets:refresh_staff:${selectedStage.id}`, 'Refresh')
+        btn(`brackets:post_public:${selectedStage.id}`, 'Post Public', ButtonStyle.Success),
+        btn(`brackets:export_csv:${selectedStage.id}`, 'Export CSV', ButtonStyle.Primary),
+        btn(`brackets:refresh_staff:${selectedStage.id}`, 'Refresh'),
+        btn('s:finish_tournament', 'Finish Event (Admin)', ButtonStyle.Danger)
       )
     );
   }
@@ -342,7 +375,8 @@ export async function buildPublicScheduleBoard(guildId, dayDate = null) {
 
   const lines = matches.map(m => {
     const slots = (byMatch.get(m.id) || []).join(' • ');
-    return `**M${m.match_number} • Lobby ${m.lobby_name}** — ${formatWhen(m.scheduled_at, settings.timezone)}\n-# ${truncate(slots || 'Teams TBA', 350)}`;
+    const mapTag = m.notes ? ` (${truncate(m.notes, 32)})` : '';
+    return `**M${m.match_number} • Lobby ${m.lobby_name}**${mapTag} — ${formatWhen(m.scheduled_at, settings.timezone)}\n-# ${truncate(slots || 'Teams TBA', 350)}`;
   });
 
   const container = new ContainerBuilder()
@@ -428,4 +462,105 @@ export async function postPublicBoard(client, guildId, kind, refId = null, overr
 
   await channel.send(payload);
   return { sent: true, channelId: targetChannelId };
+}
+
+function csvCell(value) {
+  const s = String(value ?? '');
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+/**
+ * Build downloadable lobbies & standings CSV attachments for a stage.
+ */
+export async function buildStageCsvAttachments(guildId, stageId) {
+  const settings = await getGuildSettings(guildId);
+  const stage = await one('SELECT * FROM stages WHERE id = $1', [stageId]);
+  if (!stage) return [];
+
+  const [lobbies, standings] = await Promise.all([
+    loadStageLobbies(stage.id, true),
+    standingsRows(stage.id, stage.tournament_id, undefined, stage.round_number)
+  ]);
+
+  const lobbyRows = ['match_number,lobby,status,scheduled_at,map_notes,slot,team_tag,team_name,check_in_status'];
+  for (const m of lobbies) {
+    const when = formatWhen(m.scheduled_at, settings.timezone);
+    if (!m.teams.length) {
+      lobbyRows.push([m.match_number, m.lobby_name, m.status, when, m.notes || '', '', '', '', ''].map(csvCell).join(','));
+    } else {
+      for (const t of m.teams) {
+        lobbyRows.push([
+          m.match_number,
+          m.lobby_name,
+          m.status,
+          when,
+          m.notes || '',
+          t.slot,
+          t.tag,
+          t.name,
+          t.check_in_status || 'PENDING'
+        ].map(csvCell).join(','));
+      }
+    }
+  }
+
+  const standingRows = ['rank,team_tag,team_name,total_points,placement_points,total_kills,best_rank'];
+  standings.forEach((r, idx) => {
+    standingRows.push([
+      idx + 1,
+      r.tag,
+      r.name,
+      r.cumulative_points,
+      r.placement_points,
+      r.total_kills,
+      r.best_rank ?? ''
+    ].map(csvCell).join(','));
+  });
+
+  const slug = stage.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'stage';
+  return [
+    new AttachmentBuilder(Buffer.from(lobbyRows.join('\n'), 'utf8'), { name: `${slug}-lobbies.csv` }),
+    new AttachmentBuilder(Buffer.from(standingRows.join('\n'), 'utf8'), { name: `${slug}-standings.csv` })
+  ];
+}
+
+/**
+ * Build public Components v2 Podium announcement when an Admin finishes a tournament.
+ */
+export function buildPublicChampionBoard(tournament, finalStage, standings) {
+  const medals = ['🥇', '🥈', '🥉'];
+  const podium = standings.slice(0, 3).map((r, i) =>
+    `${medals[i]} **#${i + 1} [${r.tag}] ${r.name}** — **${r.cumulative_points} pts** (${r.placement_points} place + ${r.total_kills} kills)`
+  );
+  const rest = standings.slice(3, 12).map((r, i) =>
+    `**${i + 4}.** [${r.tag}] ${r.name} — ${r.cumulative_points} pts • ${r.total_kills} kills`
+  );
+
+  const container = new ContainerBuilder()
+    .setAccentColor(0x23a55a)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `# 🏆 Tournament Complete — ${tournament.name}\n**Final Stage:** ${finalStage ? finalStage.name : 'Finals'}`
+      )
+    )
+    .addSeparatorComponents(s => s.setSpacing(SeparatorSpacingSize.Small))
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `### Official Champions\n${podium.join('\n') || '_No standings recorded._'}`
+      )
+    );
+
+  if (rest.length) {
+    container
+      .addSeparatorComponents(s => s.setSpacing(SeparatorSpacingSize.Small))
+      .addTextDisplayComponents(
+        new TextDisplayBuilder().setContent(`### Final Top Placements\n${truncate(rest.join('\n'), 1800)}`)
+      );
+  }
+
+  return {
+    components: [container],
+    flags: MessageFlags.IsComponentsV2,
+    allowedMentions: { parse: [] }
+  };
 }
