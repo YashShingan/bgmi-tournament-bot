@@ -51,7 +51,8 @@ async function fetchGuildLiveStats(guildId) {
     ),
     one(
       `SELECT COUNT(*)::int AS cnt FROM pending_registrations
-       WHERE status = 'PENDING'`
+       WHERE status = 'PENDING' AND (guild_id = $1 OR guild_id IS NULL)`,
+      [guildId]
     )
   ]);
 

@@ -167,6 +167,7 @@ CREATE TABLE IF NOT EXISTS qualifications (
 
 CREATE TABLE IF NOT EXISTS pending_registrations (
   id TEXT PRIMARY KEY,
+  guild_id TEXT,
   source TEXT NOT NULL DEFAULT 'GOOGLE_FORMS',
   form_response_id TEXT UNIQUE,
   token TEXT,
@@ -250,3 +251,4 @@ ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS map_rotation TEXT;
 ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS stream_url TEXT;
 ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS auto_threads BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS require_two_person_approval BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE pending_registrations ADD COLUMN IF NOT EXISTS guild_id TEXT;

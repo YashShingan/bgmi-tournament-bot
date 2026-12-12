@@ -2,3 +2,7 @@
 node_modules/
 .git
 *.log
+backups/
+pgdata/
+RUN_REPORT.md
+SETUP_BLOCKED.md

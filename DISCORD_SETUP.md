@@ -13,6 +13,10 @@ Follow these manual steps in the Discord Developer Portal and your test Discord 
    - Manage Roles
    - Manage Nicknames
    - Send Messages
+   - Send Messages in Threads
+   - Create Public Threads
+   - Create Private Threads
+   - Manage Threads
    - Embed Links
    - Read Message History
    - Attach Files (if result images are used)

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import express from 'express';
 
 import {
   chunk,
@@ -14,7 +15,8 @@ import {
 import { encryptSecret, decryptSecret } from '../src/crypto.js';
 import { buildPlayerGuidePayload, buildStaffGuidePayload } from '../src/ui/panels.js';
 import { buildPublicChampionBoard } from '../src/ui/brackets.js';
-import { notifyBroadcastUpdate } from '../src/web/broadcast.js';
+import { notifyBroadcastUpdate, registerBroadcastRoutes } from '../src/web/broadcast.js';
+import { getGuildSettings } from '../src/settings.js';
 import {
   RESTORE_TABLES,
   buildInsertQuery,
@@ -155,4 +157,45 @@ test('restore helpers validate identifiers, serialize JSONB arrays, and parse CL
 
 test('notifyBroadcastUpdate emits live update signals without throwing', () => {
   assert.doesNotThrow(() => notifyBroadcastUpdate('123456'));
+});
+
+test('getGuildSettings uses the passed transaction client directly', async () => {
+  let calledSql = '';
+  let calledParams = null;
+  const fakeTxClient = {
+    async query(sql, params) {
+      calledSql = sql;
+      calledParams = params;
+      return { rows: [{ guild_id: 'g_tx', team_size: 5, auto_threads: true }] };
+    }
+  };
+  const s = await getGuildSettings('g_tx', fakeTxClient);
+  assert.match(calledSql, /FROM guild_settings/);
+  assert.deepEqual(calledParams, ['g_tx']);
+  assert.equal(s.teamSize, 5);
+  assert.equal(s.autoThreads, true);
+});
+
+test('broadcast web routes serve valid HTML and inline scripts on /overlay, /standings, and /casters', async () => {
+  const app = express();
+  registerBroadcastRoutes(app);
+
+  const server = await new Promise(resolve => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const { port } = server.address();
+    for (const route of ['/overlay', '/standings', '/casters']) {
+      const res = await fetch(`http://127.0.0.1:${port}${route}`);
+      assert.equal(res.status, 200);
+      const html = await res.text();
+      assert.equal(html.includes('<script>'), true);
+      const match = html.match(/<script>([\s\S]*?)<\/script>/);
+      assert.ok(match, `Missing inline script on ${route}`);
+      assert.doesNotThrow(() => new Function(match[1]), `Invalid JS syntax in ${route}`);
+    }
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
 });

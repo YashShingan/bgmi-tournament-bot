@@ -23,6 +23,7 @@ export const config = {
   port: int(process.env.PORT, 3000),
   publicUrl: process.env.PUBLIC_URL || '',
   formsSecret: process.env.FORMS_WEBHOOK_SECRET || '',
+  roomEncryptionKey: process.env.ROOM_ENCRYPTION_KEY || '',
 
   staffRoleId: process.env.STAFF_ROLE_ID || '',
   verifiedRoleId: process.env.VERIFIED_ROLE_ID || '',

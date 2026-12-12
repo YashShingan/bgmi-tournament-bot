@@ -1,5 +1,5 @@
 import { config } from './config.js';
-import { pool, one, tx, audit } from './db.js';
+import { pool, tx, audit } from './db.js';
 
 const SETTING_COLUMNS = new Map([
   ['staffRoleId', 'staff_role_id'],
@@ -68,20 +68,11 @@ function rowToSettings(row) {
  */
 export async function getGuildSettings(guildId, clientOrPool = pool) {
   if (!guildId) return rowToSettings(null);
-  const row = await one(
+  const { rows } = await clientOrPool.query(
     'SELECT * FROM guild_settings WHERE guild_id = $1',
     [guildId]
-  ).catch(async err => {
-    if (clientOrPool !== pool) {
-      const res = await clientOrPool.query(
-        'SELECT * FROM guild_settings WHERE guild_id = $1',
-        [guildId]
-      );
-      return res.rows[0] || null;
-    }
-    throw err;
-  });
-  return rowToSettings(row);
+  );
+  return rowToSettings(rows[0] || null);
 }
 
 /**

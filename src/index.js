@@ -19,6 +19,7 @@ import { config, assertConfig } from './config.js';
 import { pool, q, one, tx, audit, enqueue, shortId } from './db.js';
 import { encryptSecret, decryptSecret } from './crypto.js';
 import { getGuildSettings, upsertGuildSettings } from './settings.js';
+import { applySchemaMigrations } from './migrate.js';
 import { notifyBroadcastUpdate, registerBroadcastRoutes } from './web/broadcast.js';
 import {
   userError,
@@ -127,7 +128,8 @@ async function buildTeamDashboard(teamId, actorId, allowManage = false) {
     components.push(
       row(
         btn(`team:remove_prompt:${teamId}`, 'Remove Member'),
-        btn(`team:finalize:${teamId}`, 'Finalize Roster', ButtonStyle.Danger),
+        btn(`team:finalize:${teamId}`, 'Finalize Roster', ButtonStyle.Success),
+        btn(`team:disband:${teamId}`, 'Disband Team', ButtonStyle.Danger),
         btn(`team:refresh:${teamId}`, 'Refresh')
       )
     );
@@ -614,6 +616,16 @@ async function runOutboxJob(job) {
     return;
   }
 
+  if (job.type === 'REMOVE_TEAM_ROLE') {
+    const { guildId, discordUserId, roleId } = job.payload;
+    if (!guildId || !discordUserId || !roleId) return;
+    const guild = await client.guilds.fetch(guildId);
+    const member = await guild.members.fetch(discordUserId).catch(() => null);
+    if (!member) return;
+    await removeRole(member, roleId, 'team role');
+    return;
+  }
+
   throw new Error(`Unknown outbox job type: ${job.type}`);
 }
 
@@ -702,9 +714,9 @@ async function sendReminders() {
     const minutes = Math.ceil((new Date(match.scheduled_at).getTime() - Date.now()) / 60000);
 
     const kind =
-      minutes >= 14 && minutes <= 15
+      minutes >= 6 && minutes <= 15
         ? 'T15'
-        : minutes >= 4 && minutes <= 5
+        : minutes >= 0 && minutes <= 5
           ? 'T5'
           : null;
 
@@ -1133,7 +1145,9 @@ async function handleButton(interaction) {
     'staff:result_page:',
     'staff:pub_result_page:',
     'match:checkin:',
-    'team:leave:'
+    'team:leave:',
+    'team:disband:',
+    'team:disband_confirm:'
   ];
   if (inPlacePlayerStaffButtons.some(p => id.startsWith(p))) {
     await deferInPlace(interaction);
@@ -1346,9 +1360,10 @@ async function handleButton(interaction) {
 
     const pending = await q(
       `SELECT * FROM pending_registrations
-       WHERE status = 'PENDING'
+       WHERE status = 'PENDING' AND (guild_id = $1 OR guild_id IS NULL)
        ORDER BY created_at
-       LIMIT 6`
+       LIMIT 6`,
+      [interaction.guildId]
     );
 
     if (!pending.length) {
@@ -1564,6 +1579,76 @@ async function handleButton(interaction) {
       await isStaff(interaction)
     );
     return replyEphemeral(interaction, dashboard);
+  }
+
+  if (id.startsWith('team:disband:')) {
+    const teamId = id.slice('team:disband:'.length);
+    const team = await one('SELECT * FROM teams WHERE id = $1', [teamId]);
+    if (!team) throw userError('That team no longer exists.');
+    if (team.roster_locked) {
+      throw userError('Locked teams can only be disbanded by an Admin in Manage Teams.');
+    }
+    if (team.captain_discord_id !== interaction.user.id && !await isStaff(interaction)) {
+      throw userError('Only the team captain or staff can disband a draft team.');
+    }
+
+    return replyEphemeral(interaction, {
+      embeds: [
+        embed(
+          'Disband Draft Team?',
+          `This permanently deletes **[${team.tag}] ${team.name}** and frees all roster members to join or create another team.`,
+          0xf23f43
+        )
+      ],
+      components: [
+        row(
+          btn(`team:disband_confirm:${teamId}`, 'Confirm Disband', ButtonStyle.Danger),
+          btn(`team:finalize_cancel:${teamId}`, 'Cancel')
+        )
+      ]
+    });
+  }
+
+  if (id.startsWith('team:disband_confirm:')) {
+    const teamId = id.slice('team:disband_confirm:'.length);
+    const staffActor = await isStaff(interaction);
+
+    const deletedTeam = await tx(async c => {
+      const teamRes = await c.query('SELECT * FROM teams WHERE id = $1 FOR UPDATE', [teamId]);
+      const team = teamRes.rows[0];
+      if (!team) throw userError('That team no longer exists.');
+      if (team.roster_locked) {
+        throw userError('Locked teams can only be disbanded by an Admin.');
+      }
+      if (team.captain_discord_id !== interaction.user.id && !staffActor) {
+        throw userError('Only the team captain or staff can disband a draft team.');
+      }
+
+      await c.query('DELETE FROM teams WHERE id = $1', [teamId]);
+      await audit(
+        {
+          guildId: team.guild_id,
+          actorId: interaction.user.id,
+          action: 'TEAM_DISBANDED_CAPTAIN',
+          entityType: 'team',
+          entityId: teamId,
+          before: { tag: team.tag, name: team.name, captain: team.captain_discord_id }
+        },
+        c
+      );
+      return team;
+    });
+
+    if (deletedTeam.role_id && interaction.guild) {
+      await interaction.guild.roles.delete(deletedTeam.role_id, 'Draft team disbanded').catch(() => {});
+    }
+
+    await refreshPanels(client, interaction.guildId);
+    return replyEphemeral(interaction, {
+      content: `✅ Disbanded draft team **[${deletedTeam.tag}] ${deletedTeam.name}**.`,
+      embeds: [],
+      components: []
+    });
   }
 
   if (id.startsWith('team:finalize_confirm:')) {
@@ -1863,6 +1948,14 @@ async function handleButton(interaction) {
         throw userError('You are no longer on this team.');
       }
 
+      if (team.role_id) {
+        await enqueue(
+          'REMOVE_TEAM_ROLE',
+          { guildId: team.guild_id, discordUserId: interaction.user.id, roleId: team.role_id },
+          c
+        );
+      }
+
       await audit(
         {
           guildId: team.guild_id,
@@ -1878,6 +1971,7 @@ async function handleButton(interaction) {
       return team;
     });
 
+    scheduleOutboxKick();
     await refreshPanels(client, interaction.guildId);
     return replyEphemeral(interaction, {
       content: `✅ You left **${leftTeam.name} [${leftTeam.tag}]**. You can now join or create another team.`,
@@ -2445,6 +2539,14 @@ async function handleStringSelect(interaction) {
         throw userError('That member is not on this team.');
       }
 
+      if (team.role_id) {
+        await enqueue(
+          'REMOVE_TEAM_ROLE',
+          { guildId: team.guild_id, discordUserId: targetUserId, roleId: team.role_id },
+          c
+        );
+      }
+
       await audit(
         {
           guildId: team.guild_id,
@@ -2458,6 +2560,8 @@ async function handleStringSelect(interaction) {
       );
     });
 
+    scheduleOutboxKick();
+    await refreshPanels(client, interaction.guildId);
     const dashboard = await buildTeamDashboard(
       teamId,
       interaction.user.id,
@@ -2790,6 +2894,14 @@ async function handleModal(interaction) {
          RETURNING id, name`,
         [interaction.guildId]
       );
+      if (prior.rows.length) {
+        await c.query(
+          `UPDATE stages
+           SET status = 'COMPLETED'
+           WHERE tournament_id = ANY($1::text[]) AND status = 'ACTIVE'`,
+          [prior.rows.map(r => r.id)]
+        );
+      }
 
       const tournamentId = shortId('trn');
       const stageId = shortId('stg');
@@ -2825,6 +2937,7 @@ async function handleModal(interaction) {
     });
 
     await refreshPanels(client, interaction.guildId);
+    notifyBroadcastUpdate(interaction.guildId);
 
     return replyEphemeral(interaction, {
       embeds: [
@@ -3404,9 +3517,7 @@ async function handleModal(interaction) {
 
       const parsedRows = parseResultCsv(csv, teamByTag, settings);
 
-      if (proofUrl !== null) {
-        await c.query('UPDATE matches SET proof_url = $2 WHERE id = $1', [matchId, proofUrl]);
-      }
+      await c.query('UPDATE matches SET proof_url = $2 WHERE id = $1', [matchId, proofUrl]);
 
       await c.query(
         `DELETE FROM results WHERE match_id = $1 AND status = 'DRAFT'`,
@@ -3553,14 +3664,16 @@ app.post('/webhooks/forms', express.raw({ type: '*/*' }), async (req, res) => {
       }
     }
 
+    const formGuildId = payload.guildId ? String(payload.guildId) : config.guildId;
     const inserted = await q(
       `INSERT INTO pending_registrations (
-         id, source, form_response_id, token, raw_payload, status, validation_errors
-       ) VALUES ($1, 'GOOGLE_FORMS', $2, $3, $4::jsonb, 'PENDING', $5::jsonb)
+         id, guild_id, source, form_response_id, token, raw_payload, status, validation_errors
+       ) VALUES ($1, $2, 'GOOGLE_FORMS', $3, $4, $5::jsonb, 'PENDING', $6::jsonb)
        ON CONFLICT (form_response_id) DO NOTHING
        RETURNING id`,
       [
         shortId('reg'),
+        formGuildId,
         responseId,
         token,
         JSON.stringify(payload),
@@ -3571,10 +3684,10 @@ app.post('/webhooks/forms', express.raw({ type: '*/*' }), async (req, res) => {
     if (inserted.length) {
       await notifyStaff(
         client,
-        config.guildId,
+        formGuildId,
         `New Google Forms registration queued (\`${responseId || inserted[0].id}\`, token \`${token || 'none'}\`). Use **Import Queue** to review.`
       );
-      await refreshPanels(client, config.guildId);
+      await refreshPanels(client, formGuildId);
     }
 
     return res.json({ ok: true, deduplicated: inserted.length === 0 });
@@ -3630,6 +3743,7 @@ async function start() {
   assertConfig();
 
   await q('SELECT 1');
+  await applySchemaMigrations();
   await q(
     `UPDATE outbox_jobs
      SET status = 'PENDING', next_attempt_at = now()

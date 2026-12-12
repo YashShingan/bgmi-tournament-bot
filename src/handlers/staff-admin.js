@@ -784,9 +784,11 @@ export async function handleStaffAdminButton(interaction, client) {
             `Add these URLs as **Browser Sources** in OBS Studio (e.g. \`1920x1080\`):`,
             `• **Live Standings Overlay (Transparent):** \`${base}/overlay?mode=leaderboard&limit=16\``,
             `• **OBS Top 3 Podium Overlay (Transparent):** \`${base}/overlay?mode=podium\``,
+            `• **Top Fraggers Overlay (Transparent):** \`${base}/overlay?mode=fraggers&limit=10\``,
             `• **Bottom Ticker Overlay (Transparent):** \`${base}/overlay?mode=ticker\``,
             `• **Lobby Slot & Check-In Overlay:** \`${base}/overlay?mode=lobby&match=1\``,
-            `• **Multi-Lobby Filter:** append \`&lobby=B\` or \`&stageId=...\` to any overlay URL`,
+            `• **Filter Parameters:** append \`&lobby=B\` (filters ` + '`leaderboard`' + ` & ` + '`lobby`' + `) or \`&stageId=...\``,
+            `• **Caster Prep Sheet (Timers & Check-Ins):** \`${base}/casters\``,
             `• **Full Public Spectator Portal:** \`${base}/standings\``,
             `• **Sanitized Live JSON API:** \`${base}/api/live\``,
             settings.streamUrl ? `\nConfigured Watch Link: ${settings.streamUrl}` : ''
@@ -1333,6 +1335,13 @@ export async function handleStaffAdminSelect(interaction, client) {
         'DELETE FROM team_members WHERE team_id = $1 AND discord_user_id = $2',
         [teamId, targetUserId]
       );
+      if (team.role_id) {
+        await enqueue(
+          'REMOVE_TEAM_ROLE',
+          { guildId: interaction.guildId, discordUserId: targetUserId, roleId: team.role_id },
+          c
+        );
+      }
       await audit(
         {
           guildId: interaction.guildId,

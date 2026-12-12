@@ -4,7 +4,7 @@ import { config } from './config.js';
 const PREFIX = 'enc:v1:';
 
 function deriveKey(secretInput) {
-  const seed = secretInput || process.env.ROOM_ENCRYPTION_KEY || config.formsSecret || config.token || 'bgmi-dev-fallback';
+  const seed = secretInput || config.roomEncryptionKey || config.formsSecret || config.token || 'bgmi-dev-fallback';
   return createHash('sha256').update(String(seed)).digest();
 }
 
