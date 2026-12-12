@@ -156,6 +156,16 @@ export async function deferEphemeral(interaction) {
   }
 }
 
+export async function deferInPlace(interaction) {
+  if (!interaction.replied && !interaction.deferred) {
+    if (interaction.isMessageComponent?.() || interaction.isFromMessage?.()) {
+      await interaction.deferUpdate();
+    } else {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    }
+  }
+}
+
 export async function errorReply(interaction, error) {
   console.error(error);
   const message = error.userMessage || 'Something went wrong. Staff should check the bot logs.';

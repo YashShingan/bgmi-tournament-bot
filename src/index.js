@@ -47,6 +47,7 @@ import {
 } from './shared.js';
 import {
   buildMemberPanelPayload,
+  buildStaffGuidePayload,
   buildStaffPanelPayload,
   refreshPanels
 } from './ui/panels.js';
@@ -498,37 +499,66 @@ function scheduleOutboxKick() {
 async function handleCommand(interaction) {
   if (!interaction.isChatInputCommand()) return;
 
-  if (interaction.commandName === 'panel') {
+  if (interaction.commandName === 'guide') {
     if (!await requireStaff(interaction)) return;
+    await deferEphemeral(interaction);
+    return replyEphemeral(interaction, buildStaffGuidePayload(1));
+  }
+
+  if (interaction.commandName === 'panel') {
+    if (!await requireAdmin(interaction)) return;
     await deferEphemeral(interaction);
 
     const settings = await getGuildSettings(interaction.guildId);
-    const memberPayload = await buildMemberPanelPayload(interaction.guildId);
-    const staffPayload = await buildStaffPanelPayload(interaction.guildId);
+    const typeChoice = interaction.options.getString('type');
+    const chosenChannel = interaction.options.getChannel('channel');
+    const targetChannel = chosenChannel?.isTextBased() ? chosenChannel : interaction.channel;
 
-    const memberMsg = await interaction.channel.send(memberPayload);
+    if (!typeChoice && !settings.staffChannelId && !chosenChannel) {
+      return replyEphemeral(interaction, {
+        embeds: [
+          embed(
+            'Choose Which Panel to Post Here',
+            'Staff Channel is not set yet, so posting both here would put Staff buttons in a player channel.\nPick one below (or use `/panel type:... channel:...` directly):'
+          )
+        ],
+        components: [
+          row(
+            btn('panel:post:member', 'Post Member Panel Here', ButtonStyle.Primary),
+            btn('panel:post:staff', 'Post Staff Panel Here', ButtonStyle.Success),
+            btn('panel:post:both', 'Post Both Here', ButtonStyle.Secondary)
+          )
+        ]
+      });
+    }
 
-    const staffChannel = settings.staffChannelId
-      ? await client.channels.fetch(settings.staffChannelId).catch(() => interaction.channel)
-      : interaction.channel;
+    const mode = typeChoice || 'both';
+    const patch = {};
 
-    const targetStaffChannel = staffChannel?.isTextBased() ? staffChannel : interaction.channel;
-    const staffMsg = await targetStaffChannel.send(staffPayload);
+    if (mode === 'member' || mode === 'both') {
+      const memberMsg = await targetChannel.send(await buildMemberPanelPayload(interaction.guildId));
+      patch.panelMemberChannelId = memberMsg.channelId;
+      patch.panelMemberMessageId = memberMsg.id;
+    }
 
-    await upsertGuildSettings(
-      interaction.guildId,
-      {
-        panelMemberChannelId: memberMsg.channelId,
-        panelMemberMessageId: memberMsg.id,
-        panelStaffChannelId: staffMsg.channelId,
-        panelStaffMessageId: staffMsg.id
-      },
-      interaction.user.id,
-      false
-    );
+    if (mode === 'staff' || mode === 'both') {
+      const staffTarget = (mode === 'both' && !chosenChannel && settings.staffChannelId)
+        ? await client.channels.fetch(settings.staffChannelId).catch(() => targetChannel)
+        : targetChannel;
+      const safeStaffChannel = staffTarget?.isTextBased() ? staffTarget : targetChannel;
+      const staffMsg = await safeStaffChannel.send(await buildStaffPanelPayload(interaction.guildId));
+      patch.panelStaffChannelId = staffMsg.channelId;
+      patch.panelStaffMessageId = staffMsg.id;
+    }
 
-    await replyEphemeral(interaction, {
-      content: `✅ Guided panels posted (Staff panel in <#${staffMsg.channelId}>).`
+    await upsertGuildSettings(interaction.guildId, patch, interaction.user.id, false);
+
+    return replyEphemeral(interaction, {
+      content: mode === 'member'
+        ? `✅ Posted **Member Panel** in <#${patch.panelMemberChannelId}>.`
+        : mode === 'staff'
+          ? `✅ Posted **Staff Control Center** in <#${patch.panelStaffChannelId}>.`
+          : `✅ Posted Member Panel in <#${patch.panelMemberChannelId}> and Staff Control Center in <#${patch.panelStaffChannelId}>.`
     });
   }
 }

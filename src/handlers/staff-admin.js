@@ -14,6 +14,7 @@ import {
   activeStage,
   btn,
   deferEphemeral,
+  deferInPlace,
   embed,
   formatWhen,
   intField,
@@ -31,7 +32,17 @@ import {
   userError
 } from '../shared.js';
 import { buildBracketsOverview, postPublicBoard } from '../ui/brackets.js';
-import { buildStaffGuidePayload, buildPlayerGuidePayload, refreshPanels } from '../ui/panels.js';
+import {
+  buildMemberPanelPayload,
+  buildPlayerGuidePayload,
+  buildStaffGuidePayload,
+  buildStaffPanelPayload,
+  refreshPanels
+} from '../ui/panels.js';
+
+function isSnowflake(value) {
+  return /^\d{17,20}$/.test(String(value || '').trim());
+}
 
 function roleLabel(roleId) {
   return roleId ? `<@&${roleId}>` : '_Not set_';
@@ -86,6 +97,9 @@ async function buildSettingsPayload(guildId) {
     .setChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
     .setMinValues(1)
     .setMaxValues(1);
+  if (isSnowflake(s.staffChannelId)) {
+    staffChanSelect.setDefaultChannels([s.staffChannelId]);
+  }
 
   const publicChanSelect = new ChannelSelectMenuBuilder()
     .setCustomId('settings:channel:public')
@@ -93,6 +107,9 @@ async function buildSettingsPayload(guildId) {
     .setChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
     .setMinValues(1)
     .setMaxValues(1);
+  if (isSnowflake(s.publicChannelId)) {
+    publicChanSelect.setDefaultChannels([s.publicChannelId]);
+  }
 
   return {
     embeds: [info],
@@ -123,14 +140,26 @@ async function buildSettingsRolesPayload(guildId, page = 1) {
     0xf0b232
   );
 
+  const makeRoleSelect = (customId, placeholder, currentRoleId) => {
+    const menu = new RoleSelectMenuBuilder()
+      .setCustomId(customId)
+      .setPlaceholder(placeholder)
+      .setMinValues(1)
+      .setMaxValues(1);
+    if (isSnowflake(currentRoleId)) {
+      menu.setDefaultRoles([currentRoleId]);
+    }
+    return menu;
+  };
+
   if (page === 1) {
     return {
       embeds: [info],
       components: [
-        row(new RoleSelectMenuBuilder().setCustomId('settings:role:staff').setPlaceholder('Select Staff (Mod) Role')),
-        row(new RoleSelectMenuBuilder().setCustomId('settings:role:verified').setPlaceholder('Select Verified Role')),
-        row(new RoleSelectMenuBuilder().setCustomId('settings:role:qualified').setPlaceholder('Select Qualified Role')),
-        row(new RoleSelectMenuBuilder().setCustomId('settings:role:eliminated').setPlaceholder('Select Eliminated Role')),
+        row(makeRoleSelect('settings:role:staff', 'Select Staff (Mod) Role', s.staffRoleId)),
+        row(makeRoleSelect('settings:role:verified', 'Select Verified Role', s.verifiedRoleId)),
+        row(makeRoleSelect('settings:role:qualified', 'Select Qualified Role', s.qualifiedRoleId)),
+        row(makeRoleSelect('settings:role:eliminated', 'Select Eliminated Role', s.eliminatedRoleId)),
         row(
           btn('settings:roles_page:2', 'Bracket Viewer Role →', ButtonStyle.Primary),
           btn('settings:back', '← Back to Settings')
@@ -142,7 +171,7 @@ async function buildSettingsRolesPayload(guildId, page = 1) {
   return {
     embeds: [info],
     components: [
-      row(new RoleSelectMenuBuilder().setCustomId('settings:role:bracket_viewer').setPlaceholder('Select Bracket Viewer Role')),
+      row(makeRoleSelect('settings:role:bracket_viewer', 'Select Bracket Viewer Role', s.bracketViewerRoleId)),
       row(
         btn('settings:roles_page:1', '← Roles Page 1'),
         btn('settings:back', '← Back to Settings', ButtonStyle.Primary)
@@ -327,6 +356,8 @@ export async function handleStaffAdminButton(interaction, client) {
     's:post_public'
   ];
   const handledPrefixes = [
+    's:guide_page:',
+    'panel:post:',
     'settings:roles_page:',
     'brackets:post_public:',
     'brackets:refresh_staff:',
@@ -343,7 +374,29 @@ export async function handleStaffAdminButton(interaction, client) {
     return false;
   }
 
-  await deferEphemeral(interaction);
+  /* Buttons clicked INSIDE an ephemeral window update in-place; buttons on public panels open a new ephemeral reply. */
+  const inPlaceButtons = ['settings:back', 'settings:toggle_auto'];
+  const inPlacePrefixes = [
+    's:guide_page:',
+    'panel:post:',
+    'settings:roles_page:',
+    'brackets:refresh_staff:',
+    'admin:team_unlock:',
+    'admin:team_remove_prompt:',
+    'admin:team_disband_prompt:',
+    'admin:team_disband_confirm:',
+    'admin:match_delete_prompt:',
+    'admin:match_delete_confirm:'
+  ];
+  const shouldUpdateInPlace = inPlaceButtons.includes(id)
+    || inPlacePrefixes.some(p => id.startsWith(p))
+    || Boolean(interaction.message?.flags?.has?.(1 << 6));
+
+  if (shouldUpdateInPlace) {
+    await deferInPlace(interaction);
+  } else {
+    await deferEphemeral(interaction);
+  }
 
   if (id === 'm:guide') {
     await replyEphemeral(interaction, buildPlayerGuidePayload());
@@ -352,7 +405,54 @@ export async function handleStaffAdminButton(interaction, client) {
 
   if (id === 's:guide') {
     if (!await requireStaff(interaction)) return true;
-    await replyEphemeral(interaction, buildStaffGuidePayload());
+    await replyEphemeral(interaction, buildStaffGuidePayload(1));
+    return true;
+  }
+
+  if (id.startsWith('s:guide_page:')) {
+    if (!await requireStaff(interaction)) return true;
+    const page = Number(id.slice('s:guide_page:'.length)) || 1;
+    await replyEphemeral(interaction, buildStaffGuidePayload(page));
+    return true;
+  }
+
+  if (id.startsWith('panel:post:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const mode = id.slice('panel:post:'.length);
+    const settings = await getGuildSettings(interaction.guildId);
+    const patch = {};
+
+    if (mode === 'member' || mode === 'both') {
+      const mMsg = await interaction.channel.send(await buildMemberPanelPayload(interaction.guildId));
+      patch.panelMemberChannelId = mMsg.channelId;
+      patch.panelMemberMessageId = mMsg.id;
+    }
+
+    if (mode === 'staff' || mode === 'both') {
+      const targetChannel = (mode === 'both' && settings.staffChannelId)
+        ? await client.channels.fetch(settings.staffChannelId).catch(() => interaction.channel)
+        : interaction.channel;
+      const safeChannel = targetChannel?.isTextBased() ? targetChannel : interaction.channel;
+      const sMsg = await safeChannel.send(await buildStaffPanelPayload(interaction.guildId));
+      patch.panelStaffChannelId = sMsg.channelId;
+      patch.panelStaffMessageId = sMsg.id;
+    }
+
+    await upsertGuildSettings(interaction.guildId, patch, interaction.user.id, false);
+    await replyEphemeral(interaction, {
+      embeds: [
+        embed(
+          'Panel Posted',
+          mode === 'member'
+            ? `✅ Posted **BGMI Tournament Hub (Players)** in <#${patch.panelMemberChannelId}>.`
+            : mode === 'staff'
+              ? `✅ Posted **BGMI Staff Control Center** in <#${patch.panelStaffChannelId}>.`
+              : `✅ Posted Member Panel in <#${patch.panelMemberChannelId}> and Staff Panel in <#${patch.panelStaffChannelId}>.`,
+          0x23a55a
+        )
+      ],
+      components: []
+    });
     return true;
   }
 
@@ -843,7 +943,7 @@ export async function handleStaffAdminSelect(interaction, client) {
     return false;
   }
 
-  await deferEphemeral(interaction);
+  await deferInPlace(interaction);
 
   if (id.startsWith('brackets:stage_select:')) {
     const mode = id.slice('brackets:stage_select:'.length);
@@ -956,7 +1056,12 @@ export async function handleStaffAdminModal(interaction, client) {
     return false;
   }
 
-  await deferEphemeral(interaction);
+  const inPlaceModals = ['modal:settings_rules', 'modal:settings_scoring', 'modal:admin_team_search'];
+  if (inPlaceModals.includes(id) || id.startsWith('modal:match_reschedule:')) {
+    await deferInPlace(interaction);
+  } else {
+    await deferEphemeral(interaction);
+  }
 
   if (id === 'modal:settings_rules') {
     if (!await requireAdmin(interaction)) return true;

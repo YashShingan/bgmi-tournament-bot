@@ -1,4 +1,4 @@
-import { REST, Routes, SlashCommandBuilder, PermissionFlagsBits } from 'discord.js';
+import { REST, Routes, SlashCommandBuilder, PermissionFlagsBits, ChannelType } from 'discord.js';
 import { config, assertConfig } from './config.js';
 
 assertConfig();
@@ -6,8 +6,31 @@ assertConfig();
 const commands = [
   new SlashCommandBuilder()
     .setName('panel')
-    .setDescription('Post BGMI tournament control panels')
+    .setDescription('Post BGMI tournament panels (Member, Staff, or Both)')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addStringOption(opt =>
+      opt
+        .setName('type')
+        .setDescription('Which panel to post')
+        .setRequired(false)
+        .addChoices(
+          { name: 'Member Panel only (for players channel)', value: 'member' },
+          { name: 'Staff Control Center only (for staff channel)', value: 'staff' },
+          { name: 'Both (Member here + Staff in configured Staff Channel)', value: 'both' }
+        )
+    )
+    .addChannelOption(opt =>
+      opt
+        .setName('channel')
+        .setDescription('Optional target channel (defaults to current channel)')
+        .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+        .setRequired(false)
+    )
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName('guide')
+    .setDescription('Open the interactive step-by-step Staff How-To Guide')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
     .toJSON()
 ];
 

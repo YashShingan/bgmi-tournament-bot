@@ -1,0 +1,600 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BGMI Tournament Bot — Animated Staff How-To Guide</title>
+  <style>
+    :root {
+      --bg: #0d1017;
+      --panel: #161a25;
+      --panel-2: #1e2433;
+      --border: #2c3449;
+      --text: #eef2ff;
+      --muted: #9aa7c2;
+      --blurple: #5865f2;
+      --green: #23a55a;
+      --amber: #f0b232;
+      --red: #f23f43;
+      --cyan: #38bdf8;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: radial-gradient(circle at 15% 0%, #1c2440 0%, var(--bg) 52%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      padding: 20px 26px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(13, 16, 23, 0.9);
+      backdrop-filter: blur(8px);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.2rem;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand p { margin: 4px 0 0; color: var(--muted); font-size: 0.86rem; }
+    .pill {
+      font-size: 0.72rem;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+    }
+    .pill.mod { background: rgba(35, 165, 90, 0.18); color: #6ee7a0; border: 1px solid rgba(35, 165, 90, 0.45); }
+    .pill.admin { background: rgba(240, 178, 50, 0.18); color: #fcd37d; border: 1px solid rgba(240, 178, 50, 0.45); }
+    .pill.info { background: rgba(88, 101, 242, 0.18); color: #a7b1ff; border: 1px solid rgba(88, 101, 242, 0.45); }
+
+    .nav-actions { display: flex; gap: 8px; align-items: center; }
+    button.btn {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 9px 14px;
+      font-weight: 600;
+      font-size: 0.86rem;
+      cursor: pointer;
+      transition: transform 0.12s, background 0.15s, border-color 0.15s;
+    }
+    button.btn:hover:not(:disabled) { border-color: var(--blurple); background: #262e42; }
+    button.btn:active:not(:disabled) { transform: translateY(1px); }
+    button.btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    button.btn.primary { background: var(--blurple); border-color: var(--blurple); color: #fff; }
+    button.btn.primary:hover:not(:disabled) { background: #4752c4; }
+
+    .progress-wrap {
+      max-width: 1180px;
+      margin: 22px auto 0;
+      padding: 0 24px;
+    }
+    .stepper {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 10px;
+      position: relative;
+    }
+    @media (max-width: 820px) { .stepper { grid-template-columns: 1fr 1fr; } }
+    .step-tab {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      text-align: left;
+      cursor: pointer;
+      color: var(--muted);
+      transition: all 0.25s ease;
+      position: relative;
+      overflow: hidden;
+    }
+    .step-tab:hover { border-color: #4f5d7e; color: var(--text); }
+    .step-tab.active {
+      background: #1b2234;
+      border-color: var(--blurple);
+      color: var(--text);
+      box-shadow: 0 0 0 2px rgba(88, 101, 242, 0.22);
+    }
+    .step-tab.done::after {
+      content: "✓";
+      position: absolute;
+      top: 10px;
+      right: 12px;
+      color: var(--green);
+      font-weight: 800;
+    }
+    .step-tab small { display: block; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.85; }
+    .step-tab strong { display: block; margin-top: 4px; font-size: 0.9rem; }
+
+    .bar-track {
+      height: 5px;
+      background: var(--panel);
+      border-radius: 999px;
+      margin-top: 14px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .bar-fill {
+      height: 100%;
+      width: 20%;
+      background: linear-gradient(90deg, var(--blurple), var(--cyan));
+      transition: width 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    main {
+      max-width: 1180px;
+      margin: 22px auto 48px;
+      padding: 0 24px;
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 20px;
+    }
+    @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px;
+      animation: fadeSlide 0.32s ease;
+    }
+    @keyframes fadeSlide {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .step-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .step-header h2 { margin: 0; font-size: 1.25rem; }
+    .lead { color: var(--muted); font-size: 0.93rem; line-height: 1.55; margin: 0 0 18px; }
+
+    .checklist { display: flex; flex-direction: column; gap: 12px; }
+    .task {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 14px 16px;
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+      transition: border-color 0.2s, transform 0.2s;
+    }
+    .task:hover { border-color: #4f5d7e; transform: translateX(2px); }
+    .num {
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      background: rgba(88, 101, 242, 0.22);
+      color: #b4beff;
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 0.82rem;
+      flex-shrink: 0;
+    }
+    .task h3 { margin: 0 0 4px; font-size: 0.96rem; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .task p { margin: 0; color: var(--muted); font-size: 0.86rem; line-height: 1.5; }
+    code {
+      font-family: var(--mono);
+      font-size: 0.82em;
+      background: #0e121b;
+      padding: 2px 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      color: #cbd5ff;
+    }
+
+    /* Animated Discord Preview */
+    .discord-mock {
+      background: #1e1f22;
+      border: 1px solid #313338;
+      border-radius: 14px;
+      padding: 16px;
+      font-size: 0.86rem;
+    }
+    .mock-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      color: #b5bac1;
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .v2-box {
+      background: #2b2d31;
+      border-left: 4px solid var(--amber);
+      border-radius: 8px;
+      padding: 14px;
+    }
+    .v2-box h4 { margin: 0 0 6px; font-size: 0.98rem; color: #fff; }
+    .v2-sec { margin-top: 12px; padding-top: 10px; border-top: 1px solid #3f4147; }
+    .v2-sec-label { font-size: 0.78rem; color: #dbdee1; font-weight: 700; margin-bottom: 8px; }
+    .d-row { display: flex; flex-wrap: wrap; gap: 7px; }
+    .d-btn {
+      padding: 6px 10px;
+      border-radius: 4px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: #4e5058;
+      color: #fff;
+      border: 1px solid transparent;
+      transition: all 0.2s;
+    }
+    .d-btn.blurple { background: #5865f2; }
+    .d-btn.green { background: #248046; }
+    .d-btn.red { background: #da373c; }
+    .d-btn.target {
+      outline: 2px solid #38bdf8;
+      box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.75);
+      animation: pulseGlow 1.5s infinite;
+    }
+    @keyframes pulseGlow {
+      0% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.75); transform: scale(1); }
+      70% { box-shadow: 0 0 0 10px rgba(56, 189, 248, 0); transform: scale(1.03); }
+      100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); transform: scale(1); }
+    }
+
+    .sandbox {
+      margin-top: 16px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+    .sandbox textarea {
+      width: 100%;
+      min-height: 92px;
+      background: #0d1017;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: var(--mono);
+      font-size: 0.84rem;
+      resize: vertical;
+    }
+    .sandbox-out {
+      margin-top: 10px;
+      font-size: 0.82rem;
+      line-height: 1.5;
+    }
+    .ok-line { color: #6ee7a0; }
+    .err-line { color: #fca5a5; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>
+        BGMI Staff How-To Guide
+        <span class="pill info">No Coding Needed</span>
+      </h1>
+      <p>Interactive animated walkthrough for Mods &amp; Admins running tournaments in Discord.</p>
+    </div>
+    <div class="nav-actions">
+      <span class="pill mod">Mod = Daily Ops</span>
+      <span class="pill admin">Admin = Manage Server</span>
+      <button class="btn" id="prevBtn">← Prev</button>
+      <button class="btn primary" id="nextBtn">Next Step →</button>
+    </div>
+  </header>
+
+  <section class="progress-wrap">
+    <div class="stepper" id="stepper"></div>
+    <div class="bar-track"><div class="bar-fill" id="barFill"></div></div>
+  </section>
+
+  <main id="mainContent"></main>
+
+  <script>
+    const STEPS = [
+      {
+        short: '1. First Setup',
+        title: 'Step 1: Set Channels, Roles & Post Panels',
+        badge: 'admin',
+        badgeLabel: 'Admin Only (Manage Server)',
+        lead: 'Do this once when preparing your Discord server. You never need to edit .env files or touch code.',
+        highlightButtons: ['s:settings', 's:create_tournament'],
+        tip: 'Keep the Member Panel in your public player channel and the Staff Control Center in a private staff-only channel!',
+        tasks: [
+          {
+            title: 'Post Member & Staff Panels Separately',
+            role: 'admin',
+            body: 'Run <code>/panel type:Member Panel only</code> inside your player channel, then run <code>/panel type:Staff Control Center only</code> inside your private staff channel.'
+          },
+          {
+            title: 'Configure Bot Settings (Dropdowns)',
+            role: 'admin',
+            body: 'Click <strong>Bot Settings</strong> on the Staff Control Center. Pick your <strong>Staff Channel</strong>, <strong>Public Announcements Channel</strong>, and Discord <strong>Roles</strong> from the dropdowns—they save live and stay selected.'
+          },
+          {
+            title: 'Create the Tournament',
+            role: 'admin',
+            body: 'Click <strong>New Event</strong>, enter your tournament name, squad size (e.g. <code>4</code> + <code>1</code> sub), nickname format (<code>TAG_IGN</code>), and Round 1 name (<code>Qualifiers</code>).'
+          }
+        ]
+      },
+      {
+        short: '2. Players & Teams',
+        title: 'Step 2: Approve Players & Wait for Locked Squads',
+        badge: 'mod',
+        badgeLabel: 'Mod + Admin',
+        lead: 'Players register themselves inside Discord. Mods just click Approve or Reject in the queue.',
+        highlightButtons: ['s:verification_queue', 's:import_queue', 's:manage_teams'],
+        tip: 'Make sure the NGF bot role in Server Settings -> Roles sits ABOVE Verified, Qualified, Eliminated, and Bracket Viewer.',
+        tasks: [
+          {
+            title: 'Approve Verified BGMI IDs',
+            role: 'mod',
+            body: 'Players click <strong>Verify BGMI ID</strong>. Mods open <strong>Verify Queue</strong> and pick <strong>Approve</strong> or <strong>Reject</strong>. Approved players receive the <code>Verified</code> role automatically.'
+          },
+          {
+            title: 'Captains Create & Lock Teams',
+            role: 'info',
+            body: 'Verified captains click <strong>Create Team</strong>, invite verified teammates, and click <strong>Finalize Roster -> Confirm Lock</strong>. The bot creates <code>TEAM | TAG</code> and updates nicknames.'
+          },
+          {
+            title: 'Fix Team Mistakes Anytime',
+            role: 'admin',
+            body: 'If a captain locked the wrong teammate, Admins open <strong>Manage Teams</strong> to <strong>Unlock Roster</strong>, remove a player, disband a team, or override a player verification.'
+          }
+        ]
+      },
+      {
+        short: '3. Lobbies & Rooms',
+        title: 'Step 3: Plan Lobbies, Check Brackets & Set Room ID',
+        badge: 'mod',
+        badgeLabel: 'Mod + Admin',
+        lead: 'Matches start as DRAFT so staff can inspect every lobby in Brackets before players see anything.',
+        highlightButtons: ['s:generate_day_plan', 's:brackets', 's:publish_schedule', 's:lobby_credentials'],
+        tip: 'Room ID & Password are NEVER posted publicly—players only see them privately inside My Schedule.',
+        tasks: [
+          {
+            title: 'Generate Day Plan (SPLIT vs FIXED)',
+            role: 'mod',
+            body: 'Click <strong>Plan Lobbies</strong>. Enter Date (<code>YYYY-MM-DD</code>) and Start Time (<code>19:00</code>). Choose <code>SPLIT</code> to reshuffle 20-team lobbies each match, or <code>FIXED</code> to keep the same Lobby A/B/C.'
+          },
+          {
+            title: 'Inspect Lobbies in Brackets',
+            role: 'mod',
+            body: 'Click <strong>Brackets</strong> on the Staff Control Center to inspect every lobby, assigned team tags, and whether Room IDs are set.'
+          },
+          {
+            title: 'Publish & Enter Room Credentials',
+            role: 'mod',
+            body: 'Click <strong>Publish Day</strong> (type <code>PUBLISH</code>), then click <strong>Room ID/Pass</strong> for each match. To change a match time later, Admins use <strong>Edit Matches</strong>.'
+          }
+        ]
+      },
+      {
+        short: '4. Scores & Advance',
+        title: 'Step 4: Upload Scores, Publish & Advance Bracket',
+        badge: 'mod',
+        badgeLabel: 'Mod -> Admin',
+        lead: 'Paste simple TAG,rank,kills rows. The bot calculates placement + kill points automatically.',
+        highlightButtons: ['s:upload_results', 's:publish_results', 's:amend_results', 's:advance_bracket'],
+        tip: 'If Auto-Post is ON in Bot Settings, Standings and Bracket Advancement automatically post to your Public Channel!',
+        hasCsvTester: true,
+        tasks: [
+          {
+            title: 'Upload Match Scores (Draft)',
+            role: 'mod',
+            body: 'Click <strong>Upload Scores</strong>, pick the match, and paste one line per team: <code>TAG,rank,kills</code> (e.g. <code>NXG,1,12</code>). Every team in that lobby must appear once with unique ranks.'
+          },
+          {
+            title: 'Publish Official Standings',
+            role: 'mod',
+            body: 'Verify the draft preview, then click <strong>Publish Scores</strong>. Players can immediately check <strong>My Results</strong> and <strong>Standings</strong>.'
+          },
+          {
+            title: 'Fix Score Typos or Advance Round',
+            role: 'admin',
+            body: 'Need a correction after publishing? Click <strong>Fix Scores</strong> (type <code>AMEND</code>). When a stage ends, click <strong>Next Round</strong> (enter Top N + type <code>ADVANCE</code>).'
+          }
+        ]
+      },
+      {
+        short: '5. Cheat Sheet',
+        title: 'Step 5: Troubleshooting & Quick Answers',
+        badge: 'info',
+        badgeLabel: 'Quick Reference',
+        lead: 'Common questions from staff and how to solve them in under 10 seconds inside Discord.',
+        highlightButtons: ['s:post_public', 's:audit_log', 's:guide', 's:refresh'],
+        tip: 'Bookmark this file (docs/staff-guide.html) or type /guide inside Discord anytime!',
+        tasks: [
+          {
+            title: 'Why did a Mod get "Admin only"?',
+            role: 'admin',
+            body: 'Destructive/configuration actions (<strong>Bot Settings</strong>, <strong>New Event</strong>, <strong>Manage Teams</strong>, <strong>Edit Matches</strong>, <strong>Fix Scores</strong>, <strong>Next Round</strong>) require Discord <strong>Manage Server</strong> permission.'
+          },
+          {
+            title: 'Bot could not rename a player?',
+            role: 'mod',
+            body: 'In Discord <strong>Server Settings -> Roles</strong>, drag the bot role above player roles. Discord never lets bots rename the Server Owner.'
+          },
+          {
+            title: 'Want to repost Schedule or Brackets publicly?',
+            role: 'mod',
+            body: 'Click <strong>Post Board</strong> and choose Schedule, Standings, or Brackets to post to your configured Public Channel or current channel.'
+          }
+        ]
+      }
+    ];
+
+    const PANEL_BUTTONS = [
+      { sec: '1️⃣ Players & Teams', items: [
+        { id: 's:verification_queue', label: 'Verify Queue', cls: 'blurple' },
+        { id: 's:import_queue', label: 'Form Queue', cls: '' },
+        { id: 's:manage_teams', label: 'Manage Teams', cls: '' },
+        { id: 's:create_tournament', label: 'New Event', cls: 'blurple' }
+      ]},
+      { sec: '2️⃣ Lobbies & Room Passwords', items: [
+        { id: 's:generate_day_plan', label: 'Plan Lobbies', cls: 'blurple' },
+        { id: 's:publish_schedule', label: 'Publish Day', cls: 'green' },
+        { id: 's:lobby_credentials', label: 'Room ID/Pass', cls: '' },
+        { id: 's:edit_matches', label: 'Edit Matches', cls: '' }
+      ]},
+      { sec: '3️⃣ Scores & Brackets', items: [
+        { id: 's:upload_results', label: 'Upload Scores', cls: 'blurple' },
+        { id: 's:publish_results', label: 'Publish Scores', cls: 'green' },
+        { id: 's:brackets', label: 'Brackets', cls: '' },
+        { id: 's:advance_bracket', label: 'Next Round', cls: 'red' },
+        { id: 's:amend_results', label: 'Fix Scores', cls: '' }
+      ]},
+      { sec: '⚙️ Announcements, Settings & Help', items: [
+        { id: 's:post_public', label: 'Post Board', cls: '' },
+        { id: 's:settings', label: 'Bot Settings', cls: '' },
+        { id: 's:audit_log', label: 'Audit Log', cls: '' },
+        { id: 's:guide', label: 'Staff Guide', cls: 'blurple' },
+        { id: 's:refresh', label: 'Refresh', cls: '' }
+      ]}
+    ];
+
+    const PLACEMENT_PTS = [10,6,5,4,3,2,1,1,0,0,0,0,0,0,0,0,0,0,0,0];
+    let currentStep = 0;
+
+    function testCsvInput(raw) {
+      const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      if (!lines.length) return '<span class="err-line">Enter at least one TAG,rank,kills line.</span>';
+      const seenTags = new Set();
+      const seenRanks = new Set();
+      const out = [];
+      for (let i = 0; i < lines.length; i++) {
+        const parts = lines[i].split(',').map(x => x.trim());
+        if (parts.length !== 3) return `<span class="err-line">Line ${i+1}: must be TAG,rank,kills</span>`;
+        const [tagRaw, rankRaw, killsRaw] = parts;
+        const tag = tagRaw.toUpperCase();
+        if (!tag) return `<span class="err-line">Line ${i+1}: empty team tag</span>`;
+        if (seenTags.has(tag)) return `<span class="err-line">Line ${i+1}: duplicate tag ${tag}</span>`;
+        if (!/^\d+$/.test(rankRaw) || !/^\d+$/.test(killsRaw)) return `<span class="err-line">Line ${i+1}: rank & kills must be numbers</span>`;
+        const rank = parseInt(rankRaw, 10);
+        const kills = parseInt(killsRaw, 10);
+        if (rank < 1 || rank > 25) return `<span class="err-line">Line ${i+1}: rank must be >= 1</span>`;
+        if (seenRanks.has(rank)) return `<span class="err-line">Line ${i+1}: duplicate rank #${rank}</span>`;
+        seenTags.add(tag);
+        seenRanks.add(rank);
+        const placePts = PLACEMENT_PTS[rank - 1] || 0;
+        const total = placePts + kills;
+        out.push(`<div class="ok-line">#${rank} <strong>[${tag}]</strong> — ${placePts} placement + ${kills} kills = <strong>${total} pts</strong></div>`);
+      }
+      return out.join('');
+    }
+
+    function render() {
+      const step = STEPS[currentStep];
+      const stepperEl = document.getElementById('stepper');
+      stepperEl.innerHTML = STEPS.map((s, idx) => `
+        <button class="step-tab ${idx === currentStep ? 'active' : ''} ${idx < currentStep ? 'done' : ''}" data-idx="${idx}">
+          <small>Step ${idx + 1} of ${STEPS.length}</small>
+          <strong>${s.short.replace(/^\d+\.\s*/, '')}</strong>
+        </button>
+      `).join('');
+
+      stepperEl.querySelectorAll('.step-tab').forEach(b => {
+        b.onclick = () => { currentStep = Number(b.dataset.idx); render(); };
+      });
+
+      document.getElementById('barFill').style.width = `${((currentStep + 1) / STEPS.length) * 100}%`;
+      document.getElementById('prevBtn').disabled = currentStep === 0;
+      document.getElementById('nextBtn').textContent = currentStep === STEPS.length - 1 ? 'Restart Tour ↺' : 'Next Step →';
+
+      const main = document.getElementById('mainContent');
+      main.innerHTML = `
+        <section class="card">
+          <div class="step-header">
+            <h2>${step.title}</h2>
+            <span class="pill ${step.badge}">${step.badgeLabel}</span>
+          </div>
+          <p class="lead">${step.lead}</p>
+          <div class="checklist">
+            ${step.tasks.map((t, i) => `
+              <div class="task">
+                <div class="num">${i + 1}</div>
+                <div>
+                  <h3>${t.title} <span class="pill ${t.role}">${t.role === 'admin' ? 'Admin' : t.role === 'mod' ? 'Mod' : 'Players'}</span></h3>
+                  <p>${t.body}</p>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+          ${step.hasCsvTester ? `
+            <div class="sandbox">
+              <div style="font-weight:700;font-size:0.88rem;margin-bottom:6px;">Try the Score CSV Format Live (Default BGMI Points)</div>
+              <textarea id="csvTester">NXG,1,12\nSOUL,2,8\nGODL,3,5</textarea>
+              <div class="sandbox-out" id="csvOut"></div>
+            </div>
+          ` : ''}
+        </section>
+
+        <aside class="card">
+          <div class="mock-title">
+            <span>Discord Staff Control Center</span>
+            <span style="color:#38bdf8;">Glowing = Click here in this step</span>
+          </div>
+          <div class="discord-mock">
+            <div class="v2-box">
+              <h4>BGMI Staff Control Center</h4>
+              <div style="color:#b5bac1;font-size:0.78rem;line-height:1.4;">
+                ➡️ <strong>Tip:</strong> ${step.tip}
+              </div>
+              ${PANEL_BUTTONS.map(sec => `
+                <div class="v2-sec">
+                  <div class="v2-sec-label">${sec.sec}</div>
+                  <div class="d-row">
+                    ${sec.items.map(b => `
+                      <span class="d-btn ${b.cls} ${step.highlightButtons.includes(b.id) ? 'target' : ''}">${b.label}</span>
+                    `).join('')}
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        </aside>
+      `;
+
+      if (step.hasCsvTester) {
+        const ta = document.getElementById('csvTester');
+        const out = document.getElementById('csvOut');
+        const updateCsv = () => { out.innerHTML = testCsvInput(ta.value); };
+        ta.addEventListener('input', updateCsv);
+        updateCsv();
+      }
+    }
+
+    document.getElementById('prevBtn').onclick = () => {
+      if (currentStep > 0) { currentStep--; render(); }
+    };
+    document.getElementById('nextBtn').onclick = () => {
+      currentStep = (currentStep + 1) % STEPS.length;
+      render();
+    };
+
+    render();
+  </script>
+</body>
+</html>

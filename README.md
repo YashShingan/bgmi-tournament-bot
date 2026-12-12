@@ -74,6 +74,7 @@ flowchart LR
 ```
 
 > Explore every flow in detail:
+> - **Animated Staff How-To Guide:** Open [docs/staff-guide.html](./docs/staff-guide.html) locally in any web browser (or run `/guide` in Discord).
 > - **Detailed Mermaid Diagrams:** [docs/WORKFLOW.md](./docs/WORKFLOW.md)
 > - **Interactive Browser Visualizer:** Open [docs/workflow-visualizer.html](./docs/workflow-visualizer.html) locally in any web browser.
 
@@ -162,6 +163,7 @@ Because `src/index.js` maintains a persistent **Discord Gateway WebSocket** conn
 │       └── staff-admin.js     # Bot Settings, Team Manager, Match/Result Overrides & Public Post
 ├── docs/
 │   ├── WORKFLOW.md            # Detailed Mermaid workflow & ER diagrams
+│   ├── staff-guide.html       # Animated offline How-To Guide & CSV tester for staff
 │   └── workflow-visualizer.html  # Offline interactive HTML workflow explorer
 ├── schema.sql                 # PostgreSQL 16 schema (13 tables)
 ├── apps-script.gs             # Optional Google Forms HMAC-SHA256 webhook script
