@@ -358,7 +358,8 @@
         <div class="meta-label">Quick Reference</div>
         <ul class="rules">
           <li><strong>Bot entry:</strong> <code>npm start</code> runs <code>src/index.js</code> (Discord Gateway + Express <code>:3000</code>).</li>
-          <li><strong>Slash command:</strong> <code>/panel</code> (requires <code>ManageGuild</code>) posts Member + Staff control panels.</li>
+          <li><strong>Slash command:</strong> <code>/panel</code> posts Components v2 Member + Staff guided control centers.</li>
+          <li><strong>Permissions:</strong> Mods (<code>STAFF_ROLE_ID</code>) handle queues/schedules/results; Admins (<code>Manage Server</code>) handle Settings, Team/Match/Result overrides, and Bracket Advance.</li>
           <li><strong>Privacy:</strong> <code>room_password</code> is redacted in <code>audit_log</code>; lobby cards are strictly ephemeral.</li>
         </ul>
       </div>
@@ -513,14 +514,14 @@
                 ]
               },
               {
-                id: 'step-12', step: '12', role: 'staff', tag: 'Staff',
-                title: 'Advance Bracket',
-                summary: 'Closes current stage, advances top N to next round, syncs roles.',
-                ids: ['s:advance_bracket', 'modal:advance_bracket', 'SYNC_QUALIFICATION_ROLES'],
-                tables: ['stages (COMPLETED -> new ACTIVE)', 'qualifications', 'outbox_jobs'],
+                id: 'step-12', step: '12', role: 'staff', tag: 'Admin',
+                title: 'Advance Bracket & Override Tools',
+                summary: 'Admins advance top N, configure Bot Settings, manage teams, or amend results.',
+                ids: ['s:advance_bracket', 's:settings', 's:manage_teams', 's:edit_matches', 's:amend_results'],
+                tables: ['stages', 'qualifications', 'guild_settings', 'outbox_jobs', 'audit_log'],
                 rules: [
-                  'Requires typing ADVANCE to confirm.',
-                  'Qualified teams get QUALIFIED_ROLE_ID; eliminated teams get ELIMINATED_ROLE_ID + BRACKET_VIEWER_ROLE_ID and lose team role.'
+                  'Requires Discord Manage Server (ManageGuild) permission.',
+                  'Auto-posts Schedule, Standings, and Brackets boards when Public Channel + Auto-Post are enabled.'
                 ]
               }
             ]

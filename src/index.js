@@ -2,16 +2,10 @@ import {
   Client,
   GatewayIntentBits,
   Events,
-  ActionRowBuilder,
-  ButtonBuilder,
   ButtonStyle,
-  ModalBuilder,
-  TextInputBuilder,
   TextInputStyle,
   StringSelectMenuBuilder,
   UserSelectMenuBuilder,
-  EmbedBuilder,
-  PermissionsBitField,
   PermissionFlagsBits,
   MessageFlags
 } from 'discord.js';
@@ -21,6 +15,50 @@ import { DateTime } from 'luxon';
 
 import { config, assertConfig } from './config.js';
 import { pool, q, one, tx, audit, enqueue, shortId } from './db.js';
+import { getGuildSettings, upsertGuildSettings } from './settings.js';
+import {
+  userError,
+  truncate,
+  chunk,
+  intField,
+  parseDateTime,
+  formatWhen,
+  formatNames,
+  seededOrder,
+  isStaff,
+  requireStaff,
+  requireAdmin,
+  replyEphemeral,
+  deferEphemeral,
+  errorReply,
+  notifyStaff,
+  lobbyLabelForIndex,
+  btn,
+  row,
+  text,
+  makeModal,
+  embed,
+  requireTournament,
+  requireStage,
+  getPlayer,
+  getTeamForUser,
+  standingsRows,
+  parseResultCsv
+} from './shared.js';
+import {
+  buildMemberPanelPayload,
+  buildStaffPanelPayload,
+  refreshPanels
+} from './ui/panels.js';
+import {
+  buildBracketsOverview,
+  postPublicBoard
+} from './ui/brackets.js';
+import {
+  handleStaffAdminButton,
+  handleStaffAdminSelect,
+  handleStaffAdminModal
+} from './handlers/staff-admin.js';
 
 const client = new Client({
   intents: [
@@ -29,346 +67,6 @@ const client = new Client({
     GatewayIntentBits.DirectMessages
   ]
 });
-
-/* -------------------------------------------------------------------------- */
-/* Helpers                                                                     */
-/* -------------------------------------------------------------------------- */
-
-function userError(message) {
-  const error = new Error(message);
-  error.userMessage = message;
-  return error;
-}
-
-function truncate(value, max = 1000) {
-  const valueText = String(value ?? '');
-  return valueText.length > max ? `${valueText.slice(0, max - 1)}…` : valueText;
-}
-
-function chunk(array, size) {
-  const result = [];
-  for (let i = 0; i < array.length; i += size) {
-    result.push(array.slice(i, i + size));
-  }
-  return result;
-}
-
-function intField(value, name, min, max) {
-  const n = Number.parseInt(String(value ?? '').trim(), 10);
-  if (!Number.isFinite(n) || n < min || n > max) {
-    throw userError(`${name} must be an integer between ${min} and ${max}.`);
-  }
-  return n;
-}
-
-function parseDateTime(dateText, timeText) {
-  const date = String(dateText || '').trim();
-  const time = String(timeText || '').trim();
-
-  const dt = DateTime.fromISO(`${date}T${time}`, { zone: config.timezone });
-  if (!dt.isValid) {
-    throw userError('Use date YYYY-MM-DD and 24-hour time HH:mm, for example 2026-12-05 and 19:00.');
-  }
-
-  return dt;
-}
-
-function formatWhen(value) {
-  const dt = DateTime.fromJSDate(new Date(value), { zone: 'utc' })
-    .setZone(config.timezone);
-
-  return dt.toFormat('dd LLL yyyy, HH:mm ZZZZ');
-}
-
-function formatNames(tag, ign, policy) {
-  const cleanIgn = String(ign || '').trim();
-  const base = policy === 'IGN' ? cleanIgn : `[${tag}] ${cleanIgn}`;
-
-  const discordNickname = base.slice(0, 32);
-  const expectedMatchName =
-    policy === 'IGN' ? cleanIgn : discordNickname;
-
-  return { discordNickname, expectedMatchName };
-}
-
-function seededOrder(teams, seed) {
-  return [...teams]
-    .map(team => ({
-      team,
-      key: createHmac('sha256', seed).update(team.id).digest('hex')
-    }))
-    .sort((a, b) => a.key.localeCompare(b.key))
-    .map(x => x.team);
-}
-
-function memberRoleIds(member) {
-  if (!member) return [];
-  if (Array.isArray(member.roles)) return member.roles;
-  if (member.roles?.cache) return [...member.roles.cache.keys()];
-  return [];
-}
-
-function hasManageGuild(member) {
-  if (!member?.permissions) return false;
-  if (typeof member.permissions.has === 'function') {
-    return member.permissions.has(PermissionFlagsBits.ManageGuild);
-  }
-  try {
-    const perms = new PermissionsBitField(BigInt(member.permissions));
-    return perms.has(PermissionFlagsBits.ManageGuild);
-  } catch {
-    return false;
-  }
-}
-
-function isStaff(interaction) {
-  const member = interaction.member;
-  const roles = memberRoleIds(member);
-
-  if (config.staffRoleId && roles.includes(config.staffRoleId)) return true;
-  if (interaction.memberPermissions?.has?.(PermissionFlagsBits.ManageGuild)) return true;
-  return hasManageGuild(member);
-}
-
-async function requireStaff(interaction) {
-  if (!isStaff(interaction)) {
-    await replyEphemeral(interaction, { content: '❌ Staff only.' });
-    return false;
-  }
-  return true;
-}
-
-async function replyEphemeral(interaction, payload) {
-  if (interaction.replied || interaction.deferred) {
-    const { ephemeral: _e, flags: _f, ...rest } = payload;
-    return interaction.editReply(rest);
-  }
-  return interaction.reply({ ...payload, flags: MessageFlags.Ephemeral });
-}
-
-async function deferEphemeral(interaction) {
-  if (!interaction.replied && !interaction.deferred) {
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-  }
-}
-
-async function errorReply(interaction, error) {
-  console.error(error);
-  const message = error.userMessage || 'Something went wrong. Staff should check the bot logs.';
-
-  try {
-    await replyEphemeral(interaction, { content: `❌ ${message}` });
-  } catch {
-    // Interaction may have expired.
-  }
-}
-
-async function notifyStaff(content) {
-  if (!config.staffChannelId || !client.isReady()) return;
-
-  try {
-    const channel = await client.channels.fetch(config.staffChannelId);
-    if (!channel?.isTextBased()) return;
-
-    await channel.send({
-      content: truncate(content, 1900),
-      allowedMentions: { parse: [] }
-    });
-  } catch (error) {
-    console.error('Could not notify staff:', error);
-  }
-}
-
-function lobbyLabelForIndex(index) {
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-  if (index < alphabet.length) return alphabet[index];
-  const first = alphabet[Math.floor(index / alphabet.length) - 1] || 'Z';
-  const second = alphabet[index % alphabet.length];
-  return `${first}${second}`;
-}
-
-/* -------------------------------------------------------------------------- */
-/* UI builders                                                                 */
-/* -------------------------------------------------------------------------- */
-
-const btn = (customId, label, style = ButtonStyle.Secondary, disabled = false) =>
-  new ButtonBuilder()
-    .setCustomId(customId)
-    .setLabel(label)
-    .setStyle(style)
-    .setDisabled(disabled);
-
-const row = (...components) =>
-  new ActionRowBuilder().addComponents(...components);
-
-function text(customId, label, style = TextInputStyle.Short, options = {}) {
-  const builder = new TextInputBuilder()
-    .setCustomId(customId)
-    .setLabel(label)
-    .setStyle(style)
-    .setRequired(options.required ?? true);
-
-  if (options.maxLength) builder.setMaxLength(options.maxLength);
-  if (options.placeholder) builder.setPlaceholder(options.placeholder);
-  if (options.value !== undefined && options.value !== null && options.value !== '') {
-    builder.setValue(String(options.value));
-  }
-
-  return builder;
-}
-
-function makeModal(customId, title, rows) {
-  const modal = new ModalBuilder().setCustomId(customId).setTitle(title);
-  for (const actionRow of rows) modal.addComponents(actionRow);
-  return modal;
-}
-
-function embed(title, description = '') {
-  return new EmbedBuilder()
-    .setColor(0x5865f2)
-    .setTitle(truncate(title, 256))
-    .setDescription(truncate(description, 4000))
-    .setTimestamp();
-}
-
-function memberPanelComponents() {
-  return [
-    row(
-      btn('m:verify', 'Verify BGMI ID', ButtonStyle.Primary),
-      btn('m:create_team', 'Create Team', ButtonStyle.Primary),
-      btn('m:my_team', 'My Team'),
-      btn('m:my_schedule', 'My Schedule'),
-      btn('m:my_results', 'My Results')
-    ),
-    row(
-      btn('m:standings', 'Standings'),
-      btn('m:brackets', 'Brackets')
-    )
-  ];
-}
-
-function staffPanelComponents() {
-  return [
-    row(
-      btn('s:verification_queue', 'Verification Queue'),
-      btn('s:import_queue', 'Import Queue'),
-      btn('s:create_tournament', 'Create Tournament', ButtonStyle.Primary),
-      btn('s:generate_day_plan', 'Generate Day Plan', ButtonStyle.Primary),
-      btn('s:publish_schedule', 'Publish Schedule')
-    ),
-    row(
-      btn('s:lobby_credentials', 'Lobby Credentials'),
-      btn('s:upload_results', 'Upload Results'),
-      btn('s:publish_results', 'Publish Results'),
-      btn('s:advance_bracket', 'Advance Bracket', ButtonStyle.Danger),
-      btn('s:audit_log', 'Audit Log')
-    )
-  ];
-}
-
-/* -------------------------------------------------------------------------- */
-/* Database lookups                                                            */
-/* -------------------------------------------------------------------------- */
-
-async function activeTournament(guildId, clientOrPool = pool) {
-  const { rows } = await clientOrPool.query(
-    `SELECT * FROM tournaments
-     WHERE guild_id = $1 AND status = 'ACTIVE'
-     ORDER BY created_at DESC
-     LIMIT 1`,
-    [guildId]
-  );
-  return rows[0] || null;
-}
-
-async function requireTournament(guildId, clientOrPool = pool) {
-  const tournament = await activeTournament(guildId, clientOrPool);
-  if (!tournament) {
-    throw userError('No active tournament. Ask staff to use **Create Tournament** first.');
-  }
-  return tournament;
-}
-
-async function activeStage(tournamentId, clientOrPool = pool) {
-  const { rows } = await clientOrPool.query(
-    `SELECT * FROM stages
-     WHERE tournament_id = $1 AND status = 'ACTIVE'
-     ORDER BY round_number DESC
-     LIMIT 1`,
-    [tournamentId]
-  );
-  return rows[0] || null;
-}
-
-async function requireStage(tournamentId, clientOrPool = pool) {
-  const stage = await activeStage(tournamentId, clientOrPool);
-  if (!stage) throw userError('No active stage found.');
-  return stage;
-}
-
-async function getPlayer(guildId, discordUserId, clientOrPool = pool) {
-  const { rows } = await clientOrPool.query(
-    `SELECT * FROM players
-     WHERE guild_id = $1 AND discord_user_id = $2`,
-    [guildId, discordUserId]
-  );
-  return rows[0] || null;
-}
-
-async function getTeamForUser(tournamentId, discordUserId, clientOrPool = pool) {
-  const { rows } = await clientOrPool.query(
-    `SELECT t.*, tm.role AS member_role
-     FROM team_members tm
-     JOIN teams t ON t.id = tm.team_id
-     WHERE tm.tournament_id = $1 AND tm.discord_user_id = $2`,
-    [tournamentId, discordUserId]
-  );
-  return rows[0] || null;
-}
-
-async function standingsRows(stageId, tournamentId, clientOrPool = pool, roundNumber = 1) {
-  const { rows } = await clientOrPool.query(
-    `SELECT
-       t.id,
-       t.tag,
-       t.name,
-       COALESCE(SUM(r.total_points), 0)::int AS cumulative_points,
-       COALESCE(SUM(r.placement_points), 0)::int AS placement_points,
-       COALESCE(SUM(r.kills), 0)::int AS total_kills,
-       MIN(r.rank) AS best_rank
-     FROM teams t
-     LEFT JOIN match_teams mt ON mt.team_id = t.id
-     LEFT JOIN matches m
-       ON m.id = mt.match_id
-      AND m.stage_id = $1
-      AND m.status = 'PUBLISHED'
-     LEFT JOIN results r
-       ON r.match_id = m.id
-      AND r.team_id = t.id
-      AND r.status = 'PUBLISHED'
-     WHERE t.tournament_id = $2
-       AND t.roster_locked = TRUE
-       AND (
-         $3::int = 1
-         OR EXISTS (
-           SELECT 1
-           FROM qualifications q_in
-           WHERE q_in.next_stage_id = $1
-             AND q_in.team_id = t.id
-             AND q_in.status = 'QUALIFIED'
-         )
-       )
-     GROUP BY t.id, t.tag, t.name
-     ORDER BY
-       cumulative_points DESC,
-       placement_points DESC,
-       total_kills DESC,
-       best_rank ASC NULLS LAST,
-       t.tag ASC`,
-    [stageId, tournamentId, roundNumber]
-  );
-  return rows;
-}
 
 /* -------------------------------------------------------------------------- */
 /* Team dashboard and lobby card                                               */
@@ -482,11 +180,13 @@ async function lobbyCardPayload(matchId, discordUserId) {
     throw userError('Your roster is not finalized, so no match-name policy exists yet.');
   }
 
+  const settings = await getGuildSettings(team.guild_id);
+
   const card = embed(
     `Lobby Card — ${match.stage_name}`,
     'Use the exact configured match name. Staff verifies your BGMI UID and in-game name.'
   ).addFields(
-    { name: 'When', value: formatWhen(match.scheduled_at), inline: true },
+    { name: 'When', value: formatWhen(match.scheduled_at, settings.timezone), inline: true },
     { name: 'Match', value: `M${match.match_number} • Lobby ${match.lobby_name}`, inline: true },
     { name: 'Slot', value: String(assigned.slot), inline: true },
     { name: 'Team', value: `${team.name} [${team.tag}]`, inline: true },
@@ -505,83 +205,6 @@ async function lobbyCardPayload(matchId, discordUserId) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Result parsing                                                              */
-/* -------------------------------------------------------------------------- */
-
-function parseResultCsv(raw, teamByTag) {
-  const lines = String(raw || '')
-    .split(/\r?\n/)
-    .map(line => line.trim())
-    .filter(Boolean);
-
-  if (!lines.length) {
-    throw userError('Provide at least one TAG,rank,kills row.');
-  }
-
-  const seenTags = new Set();
-  const seenRanks = new Set();
-  const maxRank = teamByTag.size;
-
-  const rows = lines.map((line, index) => {
-    const parts = line.split(',').map(x => String(x ?? '').trim());
-    if (parts.length !== 3) {
-      throw userError(`Line ${index + 1}: expected format TAG,rank,kills.`);
-    }
-
-    const [tagRaw, rankRaw, killsRaw] = parts;
-    const tag = tagRaw.toUpperCase();
-
-    if (!teamByTag.has(tag)) {
-      throw userError(`Line ${index + 1}: unknown team tag "${tagRaw}".`);
-    }
-    if (seenTags.has(tag)) {
-      throw userError(`Line ${index + 1}: duplicate team tag "${tag}".`);
-    }
-
-    if (!/^\d+$/.test(rankRaw) || !/^\d+$/.test(killsRaw)) {
-      throw userError(`Line ${index + 1}: rank and kills must be integers.`);
-    }
-
-    const rank = Number.parseInt(rankRaw, 10);
-    const kills = Number.parseInt(killsRaw, 10);
-
-    if (!Number.isFinite(rank) || rank < 1 || rank > maxRank) {
-      throw userError(`Line ${index + 1}: rank must be between 1 and ${maxRank}.`);
-    }
-    if (!Number.isFinite(kills) || kills < 0) {
-      throw userError(`Line ${index + 1}: kills must be zero or a positive integer.`);
-    }
-    if (seenRanks.has(rank)) {
-      throw userError(`Line ${index + 1}: duplicate rank ${rank}.`);
-    }
-
-    seenTags.add(tag);
-    seenRanks.add(rank);
-
-    const placementPoints = config.placementPoints[rank - 1] ?? 0;
-    const killPoints = kills * config.killPointsPerKill;
-
-    return {
-      teamId: teamByTag.get(tag),
-      tag,
-      rank,
-      kills,
-      placementPoints,
-      killPoints,
-      totalPoints: placementPoints + killPoints
-    };
-  });
-
-  if (rows.length !== teamByTag.size) {
-    throw userError(
-      `Expected ${teamByTag.size} result rows, one for every team in the match, but received ${rows.length}.`
-    );
-  }
-
-  return rows;
-}
-
-/* -------------------------------------------------------------------------- */
 /* Background jobs and reminders                                               */
 /* -------------------------------------------------------------------------- */
 
@@ -592,7 +215,7 @@ async function addRole(member, roleId, label) {
   try {
     await member.roles.add(roleId);
   } catch (error) {
-    await notifyStaff(`Could not add ${label} to <@${member.id}>: ${error.message}`);
+    await notifyStaff(client, member.guild?.id, `Could not add ${label} to <@${member.id}>: ${error.message}`);
   }
 }
 
@@ -601,7 +224,7 @@ async function removeRole(member, roleId, label) {
   try {
     await member.roles.remove(roleId);
   } catch (error) {
-    await notifyStaff(`Could not remove ${label} from <@${member.id}>: ${error.message}`);
+    await notifyStaff(client, member.guild?.id, `Could not remove ${label} from <@${member.id}>: ${error.message}`);
   }
 }
 
@@ -610,16 +233,17 @@ async function runOutboxJob(job) {
 
   if (job.type === 'ASSIGN_VERIFIED_ROLE') {
     const { guildId, discordUserId, verified } = job.payload;
-    if (!config.verifiedRoleId) return;
+    const settings = await getGuildSettings(guildId);
+    if (!settings.verifiedRoleId) return;
 
     const guild = await client.guilds.fetch(guildId);
     const member = await guild.members.fetch(discordUserId).catch(() => null);
     if (!member) return;
 
     if (verified) {
-      await addRole(member, config.verifiedRoleId, 'Verified');
+      await addRole(member, settings.verifiedRoleId, 'Verified');
     } else {
-      await removeRole(member, config.verifiedRoleId, 'Verified');
+      await removeRole(member, settings.verifiedRoleId, 'Verified');
     }
     return;
   }
@@ -664,7 +288,7 @@ async function runOutboxJob(job) {
         .catch(() => null);
 
       if (!member) {
-        await notifyStaff(`Roster member <@${snapshot.discord_user_id}> left the server.`);
+        await notifyStaff(client, team.guild_id, `Roster member <@${snapshot.discord_user_id}> left the server.`);
         continue;
       }
 
@@ -674,10 +298,12 @@ async function runOutboxJob(job) {
         try {
           await member.setNickname(snapshot.discord_nickname);
         } catch (error) {
-          await notifyStaff(`Could not rename <@${member.id}>: ${error.message}`);
+          await notifyStaff(client, team.guild_id, `Could not rename <@${member.id}>: ${error.message}`);
         }
       } else {
         await notifyStaff(
+          client,
+          team.guild_id,
           `Cannot change nickname for <@${member.id}>. Put the bot role above their highest role; server owners cannot be renamed by bots.`
         );
       }
@@ -688,11 +314,14 @@ async function runOutboxJob(job) {
 
   if (job.type === 'SYNC_QUALIFICATION_ROLES') {
     const { guildId, stageId } = job.payload;
+    const settings = await getGuildSettings(guildId);
     const guild = await client.guilds.fetch(guildId);
 
-    if (!config.qualifiedRoleId || !config.eliminatedRoleId || !config.bracketViewerRoleId) {
+    if (!settings.qualifiedRoleId || !settings.eliminatedRoleId || !settings.bracketViewerRoleId) {
       await notifyStaff(
-        'Qualification role sync skipped because QUALIFIED_ROLE_ID, ELIMINATED_ROLE_ID, or BRACKET_VIEWER_ROLE_ID is missing.'
+        client,
+        guildId,
+        'Qualification role sync skipped because Qualified, Eliminated, or Bracket Viewer role ID is missing.'
       );
       return;
     }
@@ -716,12 +345,12 @@ async function runOutboxJob(job) {
         if (!member) continue;
 
         if (qualification.status === 'QUALIFIED') {
-          await addRole(member, config.qualifiedRoleId, 'Qualified');
-          await removeRole(member, config.eliminatedRoleId, 'Eliminated');
+          await addRole(member, settings.qualifiedRoleId, 'Qualified');
+          await removeRole(member, settings.eliminatedRoleId, 'Eliminated');
         } else {
-          await addRole(member, config.eliminatedRoleId, 'Eliminated');
-          await addRole(member, config.bracketViewerRoleId, 'Bracket Viewer');
-          await removeRole(member, config.qualifiedRoleId, 'Qualified');
+          await addRole(member, settings.eliminatedRoleId, 'Eliminated');
+          await addRole(member, settings.bracketViewerRoleId, 'Bracket Viewer');
+          await removeRole(member, settings.qualifiedRoleId, 'Qualified');
           await removeRole(member, qualification.role_id, 'team role');
         }
       }
@@ -785,7 +414,11 @@ async function processOutbox() {
           ]
         );
 
-        await notifyStaff(`Outbox job ${job.type} failed (attempt ${attempts}/5): ${error.message}`);
+        await notifyStaff(
+          client,
+          job.payload?.guildId || config.guildId,
+          `Outbox job ${job.type} failed (attempt ${attempts}/5): ${error.message}`
+        );
       }
     }
   } finally {
@@ -794,24 +427,28 @@ async function processOutbox() {
 }
 
 async function sendReminders() {
-  if (!client.isReady() || !config.staffChannelId) return;
-
-  const channel = await client.channels
-    .fetch(config.staffChannelId)
-    .catch(() => null);
-
-  if (!channel?.isTextBased()) return;
+  if (!client.isReady()) return;
 
   const upcoming = await q(
-    `SELECT m.*, s.name AS stage_name
+    `SELECT m.*, s.name AS stage_name, tr.guild_id
      FROM matches m
      JOIN stages s ON s.id = m.stage_id
+     JOIN tournaments tr ON tr.id = m.tournament_id
      WHERE m.status = 'PUBLISHED'
        AND m.scheduled_at BETWEEN now() AND now() + interval '16 minutes'
      ORDER BY m.scheduled_at`
   );
 
   for (const match of upcoming) {
+    const settings = await getGuildSettings(match.guild_id);
+    if (!settings.staffChannelId) continue;
+
+    const channel = await client.channels
+      .fetch(settings.staffChannelId)
+      .catch(() => null);
+
+    if (!channel?.isTextBased()) continue;
+
     const minutes = Math.ceil((new Date(match.scheduled_at).getTime() - Date.now()) / 60000);
 
     const kind =
@@ -835,7 +472,7 @@ async function sendReminders() {
 
     const reminder = embed(
       `Match reminder (${kind}) — ${match.stage_name}`,
-      `M${match.match_number} • Lobby ${match.lobby_name} starts at ${formatWhen(match.scheduled_at)}.`
+      `M${match.match_number} • Lobby ${match.lobby_name} starts at ${formatWhen(match.scheduled_at, settings.timezone)}.`
     ).addFields({
       name: 'Player action',
       value: 'Open **My Schedule**, select this match, and follow the exact match-name instruction.'
@@ -865,38 +502,41 @@ async function handleCommand(interaction) {
     if (!await requireStaff(interaction)) return;
     await deferEphemeral(interaction);
 
-    const memberPanel = embed(
-      'BGMI Tournament — Players',
-      'Verify your BGMI ID, create or manage a team, view schedules, lobby details, results, standings, and brackets.'
-    );
+    const settings = await getGuildSettings(interaction.guildId);
+    const memberPayload = await buildMemberPanelPayload(interaction.guildId);
+    const staffPayload = await buildStaffPanelPayload(interaction.guildId);
 
-    const staffPanel = embed(
-      'BGMI Tournament — Staff',
-      'Create the tournament, approve verification, generate schedules, enter rooms, upload results, and advance brackets.'
-    );
+    const memberMsg = await interaction.channel.send(memberPayload);
 
-    await interaction.channel.send({
-      embeds: [memberPanel],
-      components: memberPanelComponents()
-    });
-
-    const staffChannel = config.staffChannelId
-      ? await client.channels.fetch(config.staffChannelId).catch(() => interaction.channel)
+    const staffChannel = settings.staffChannelId
+      ? await client.channels.fetch(settings.staffChannelId).catch(() => interaction.channel)
       : interaction.channel;
 
     const targetStaffChannel = staffChannel?.isTextBased() ? staffChannel : interaction.channel;
+    const staffMsg = await targetStaffChannel.send(staffPayload);
 
-    await targetStaffChannel.send({
-      embeds: [staffPanel],
-      components: staffPanelComponents()
+    await upsertGuildSettings(
+      interaction.guildId,
+      {
+        panelMemberChannelId: memberMsg.channelId,
+        panelMemberMessageId: memberMsg.id,
+        panelStaffChannelId: staffMsg.channelId,
+        panelStaffMessageId: staffMsg.id
+      },
+      interaction.user.id,
+      false
+    );
+
+    await replyEphemeral(interaction, {
+      content: `✅ Guided panels posted (Staff panel in <#${staffMsg.channelId}>).`
     });
-
-    await replyEphemeral(interaction, { content: '✅ Panels posted.' });
   }
 }
 
 async function handleButton(interaction) {
   const id = interaction.customId;
+
+  if (await handleStaffAdminButton(interaction, client)) return;
 
   /* Buttons that must call showModal directly, without deferring. */
 
@@ -931,7 +571,7 @@ async function handleButton(interaction) {
       const dashboard = await buildTeamDashboard(
         existing.id,
         interaction.user.id,
-        isStaff(interaction)
+        await isStaff(interaction)
       );
       return replyEphemeral(interaction, dashboard);
     }
@@ -948,20 +588,21 @@ async function handleButton(interaction) {
   }
 
   if (id === 's:create_tournament') {
-    if (!await requireStaff(interaction)) return;
+    if (!await requireAdmin(interaction)) return;
+    const settings = await getGuildSettings(interaction.guildId);
 
     const modal = makeModal('modal:create_tournament', 'Create Tournament', [
       row(text('name', 'Tournament name', TextInputStyle.Short, { maxLength: 64 })),
       row(text('team_size', 'Players per team', TextInputStyle.Short, {
-        value: config.teamSize,
+        value: settings.teamSize,
         maxLength: 2
       })),
       row(text('max_subs', 'Maximum substitutes', TextInputStyle.Short, {
-        value: config.maxSubs,
+        value: settings.maxSubs,
         maxLength: 2
       })),
       row(text('nickname_policy', 'TAG_IGN or IGN', TextInputStyle.Short, {
-        value: config.nicknamePolicy,
+        value: settings.nicknamePolicy,
         maxLength: 10
       })),
       row(text('first_stage_name', 'First stage name', TextInputStyle.Short, {
@@ -975,10 +616,11 @@ async function handleButton(interaction) {
 
   if (id === 's:generate_day_plan') {
     if (!await requireStaff(interaction)) return;
+    const settings = await getGuildSettings(interaction.guildId);
     const tournament = await requireTournament(interaction.guildId);
     await requireStage(tournament.id);
 
-    const tomorrow = DateTime.now().setZone(config.timezone).plus({ days: 1 }).toISODate();
+    const tomorrow = DateTime.now().setZone(settings.timezone).plus({ days: 1 }).toISODate();
 
     const modal = makeModal('modal:generate_plan', 'Generate Day Plan', [
       row(text('day_date', 'Date YYYY-MM-DD', TextInputStyle.Short, {
@@ -995,11 +637,11 @@ async function handleButton(interaction) {
         placeholder: 'FIXED = same 20 teams for 3 matches; SPLIT = 3 lobbies'
       })),
       row(text('teams_per_match', 'Teams per match', TextInputStyle.Short, {
-        value: config.teamsPerMatch,
+        value: settings.teamsPerMatch,
         maxLength: 2
       })),
       row(text('matches_per_day', 'Matches per day', TextInputStyle.Short, {
-        value: config.matchesPerDay,
+        value: settings.matchesPerDay,
         maxLength: 2
       }))
     ]);
@@ -1019,7 +661,8 @@ async function handleButton(interaction) {
   }
 
   if (id === 's:advance_bracket') {
-    if (!await requireStaff(interaction)) return;
+    if (!await requireAdmin(interaction)) return;
+    const settings = await getGuildSettings(interaction.guildId);
 
     const modal = makeModal('modal:advance_bracket', 'Advance Bracket', [
       row(text('top_n', 'Teams qualifying', TextInputStyle.Short, {
@@ -1031,11 +674,11 @@ async function handleButton(interaction) {
         maxLength: 40
       })),
       row(text('next_teams_per_match', 'Teams per match', TextInputStyle.Short, {
-        value: config.teamsPerMatch,
+        value: settings.teamsPerMatch,
         maxLength: 2
       })),
       row(text('next_matches_per_day', 'Matches per day', TextInputStyle.Short, {
-        value: config.matchesPerDay,
+        value: settings.matchesPerDay,
         maxLength: 2
       })),
       row(text('confirm', 'Type ADVANCE', TextInputStyle.Short, { maxLength: 10 }))
@@ -1089,12 +732,13 @@ async function handleButton(interaction) {
     const dashboard = await buildTeamDashboard(
       team.id,
       interaction.user.id,
-      isStaff(interaction)
+      await isStaff(interaction)
     );
     return replyEphemeral(interaction, dashboard);
   }
 
   if (id === 'm:my_schedule') {
+    const settings = await getGuildSettings(interaction.guildId);
     const tournament = await requireTournament(interaction.guildId);
     const stage = await requireStage(tournament.id);
     const team = await getTeamForUser(tournament.id, interaction.user.id);
@@ -1131,7 +775,7 @@ async function handleButton(interaction) {
     }
 
     const lines = matches.map(m =>
-      `• ${formatWhen(m.scheduled_at)} — M${m.match_number} • Lobby ${m.lobby_name}`
+      `• ${formatWhen(m.scheduled_at, settings.timezone)} — M${m.match_number} • Lobby ${m.lobby_name}`
     );
 
     const select = new StringSelectMenuBuilder()
@@ -1140,7 +784,7 @@ async function handleButton(interaction) {
       .setMinValues(1)
       .setMaxValues(1)
       .addOptions(matches.map(m => ({
-        label: truncate(`${formatWhen(m.scheduled_at)} • M${m.match_number} ${m.lobby_name}`, 100),
+        label: truncate(`${formatWhen(m.scheduled_at, settings.timezone)} • M${m.match_number} ${m.lobby_name}`, 100),
         value: m.id,
         description: truncate(m.stage_name, 100)
       })));
@@ -1207,51 +851,10 @@ async function handleButton(interaction) {
   }
 
   if (id === 'm:brackets') {
-    const tournament = await requireTournament(interaction.guildId);
-
-    const stages = await q(
-      `SELECT s.*,
-              COUNT(q.team_id) FILTER (WHERE q.status = 'QUALIFIED')::int AS qualified_count,
-              COUNT(q.team_id) FILTER (WHERE q.status = 'ELIMINATED')::int AS eliminated_count
-       FROM stages s
-       LEFT JOIN qualifications q ON q.stage_id = s.id
-       WHERE s.tournament_id = $1
-       GROUP BY s.id
-       ORDER BY s.round_number`,
-      [tournament.id]
-    );
-
-    const team = await getTeamForUser(tournament.id, interaction.user.id);
-    const myQualifications = team
-      ? await q(
-          `SELECT q.*, s.name AS stage_name
-           FROM qualifications q
-           JOIN stages s ON s.id = q.stage_id
-           WHERE q.team_id = $1
-           ORDER BY s.round_number`,
-          [team.id]
-        )
-      : [];
-
-    const stageLines = stages.map(s =>
-      `• Round ${s.round_number}: **${s.name}** — ${s.status} — ${s.qualified_count} qualified, ${s.eliminated_count} eliminated`
-    );
-
-    const bracket = embed(tournament.name, stageLines.join('\n') || 'No stages yet.');
-
-    if (myQualifications.length) {
-      bracket.addFields({
-        name: `Your team: ${team.name} [${team.tag}]`,
-        value: truncate(
-          myQualifications
-            .map(qual => `${qual.stage_name}: **${qual.status}**, position #${qual.position ?? '—'}, ${qual.cumulative_points} pts`)
-            .join('\n'),
-          1000
-        )
-      });
-    }
-
-    return replyEphemeral(interaction, { embeds: [bracket] });
+    const payload = await buildBracketsOverview(interaction.guildId, interaction.user.id, {
+      staffView: false
+    });
+    return replyEphemeral(interaction, payload);
   }
 
   if (id === 's:verification_queue') {
@@ -1355,6 +958,7 @@ async function handleButton(interaction) {
   if (id === 's:lobby_credentials') {
     if (!await requireStaff(interaction)) return;
 
+    const settings = await getGuildSettings(interaction.guildId);
     const tournament = await requireTournament(interaction.guildId);
     const stage = await requireStage(tournament.id);
 
@@ -1376,7 +980,7 @@ async function handleButton(interaction) {
       .setMinValues(1)
       .setMaxValues(1)
       .addOptions(matches.map(m => ({
-        label: truncate(`${formatWhen(m.scheduled_at)} • M${m.match_number} ${m.lobby_name}`, 100),
+        label: truncate(`${formatWhen(m.scheduled_at, settings.timezone)} • M${m.match_number} ${m.lobby_name}`, 100),
         value: m.id,
         description: m.room_id ? truncate(`Room set: ${m.room_id}`, 100) : 'Room not set'
       })));
@@ -1390,6 +994,7 @@ async function handleButton(interaction) {
   if (id === 's:upload_results') {
     if (!await requireStaff(interaction)) return;
 
+    const settings = await getGuildSettings(interaction.guildId);
     const tournament = await requireTournament(interaction.guildId);
     const stage = await requireStage(tournament.id);
 
@@ -1411,7 +1016,7 @@ async function handleButton(interaction) {
       .setMinValues(1)
       .setMaxValues(1)
       .addOptions(matches.map(m => ({
-        label: truncate(`${formatWhen(m.scheduled_at)} • M${m.match_number} ${m.lobby_name}`, 100),
+        label: truncate(`${formatWhen(m.scheduled_at, settings.timezone)} • M${m.match_number} ${m.lobby_name}`, 100),
         value: m.id,
         description: 'Enter TAG,rank,kills rows'
       })));
@@ -1425,6 +1030,7 @@ async function handleButton(interaction) {
   if (id === 's:publish_results') {
     if (!await requireStaff(interaction)) return;
 
+    const settings = await getGuildSettings(interaction.guildId);
     const tournament = await requireTournament(interaction.guildId);
     const stage = await requireStage(tournament.id);
 
@@ -1449,7 +1055,7 @@ async function handleButton(interaction) {
       .setMinValues(1)
       .setMaxValues(1)
       .addOptions(matches.map(m => ({
-        label: truncate(`${formatWhen(m.scheduled_at)} • M${m.match_number} ${m.lobby_name}`, 100),
+        label: truncate(`${formatWhen(m.scheduled_at, settings.timezone)} • M${m.match_number} ${m.lobby_name}`, 100),
         value: m.id,
         description: 'Publish all draft rows for this match'
       })));
@@ -1492,7 +1098,7 @@ async function handleButton(interaction) {
     const dashboard = await buildTeamDashboard(
       teamId,
       interaction.user.id,
-      isStaff(interaction)
+      await isStaff(interaction)
     );
     return replyEphemeral(interaction, dashboard);
   }
@@ -1503,7 +1109,7 @@ async function handleButton(interaction) {
     if (!team) throw userError('That team no longer exists.');
 
     if (team.roster_locked) throw userError('Roster is locked.');
-    if (team.captain_discord_id !== interaction.user.id && !isStaff(interaction)) {
+    if (team.captain_discord_id !== interaction.user.id && !await isStaff(interaction)) {
       throw userError('Only the captain or staff can remove members.');
     }
 
@@ -1546,7 +1152,7 @@ async function handleButton(interaction) {
     if (!team) throw userError('That team no longer exists.');
 
     if (team.roster_locked) throw userError('Roster is already locked.');
-    if (team.captain_discord_id !== interaction.user.id && !isStaff(interaction)) {
+    if (team.captain_discord_id !== interaction.user.id && !await isStaff(interaction)) {
       throw userError('Only the captain or staff can finalize the roster.');
     }
 
@@ -1571,13 +1177,14 @@ async function handleButton(interaction) {
     const dashboard = await buildTeamDashboard(
       teamId,
       interaction.user.id,
-      isStaff(interaction)
+      await isStaff(interaction)
     );
     return replyEphemeral(interaction, dashboard);
   }
 
   if (id.startsWith('team:finalize_confirm:')) {
     const teamId = id.slice('team:finalize_confirm:'.length);
+    const staffActor = await isStaff(interaction);
 
     await tx(async c => {
       const teamResult = await c.query(
@@ -1589,7 +1196,7 @@ async function handleButton(interaction) {
       if (!team) throw userError('That team no longer exists.');
       if (team.roster_locked) throw userError('Roster is already locked.');
 
-      if (team.captain_discord_id !== interaction.user.id && !isStaff(interaction)) {
+      if (team.captain_discord_id !== interaction.user.id && !staffActor) {
         throw userError('Only the captain or staff can finalize the roster.');
       }
 
@@ -1690,11 +1297,12 @@ async function handleButton(interaction) {
     });
 
     scheduleOutboxKick();
+    await refreshPanels(client, interaction.guildId);
 
     const dashboard = await buildTeamDashboard(
       teamId,
       interaction.user.id,
-      isStaff(interaction)
+      staffActor
     );
     return replyEphemeral(interaction, dashboard);
   }
@@ -1858,6 +1466,8 @@ async function handleStringSelect(interaction) {
   const id = interaction.customId;
   const value = interaction.values[0];
 
+  if (await handleStaffAdminSelect(interaction, client)) return;
+
   /* Select menus that open modals MUST NOT defer first. */
 
   if (id === 'staff:lobby_select') {
@@ -1986,6 +1596,7 @@ async function handleStringSelect(interaction) {
     });
 
     scheduleOutboxKick();
+    await refreshPanels(client, interaction.guildId);
 
     return replyEphemeral(interaction, {
       content: `${approved ? '✅ Approved' : '❌ Rejected'} <@${targetUserId}> (\`${updated.bgmi_uid}\` / \`${updated.ign}\`).`
@@ -2049,6 +1660,8 @@ async function handleStringSelect(interaction) {
         c
       );
     });
+
+    await refreshPanels(client, interaction.guildId);
 
     return replyEphemeral(interaction, {
       content: `Marked form submission \`${regId}\` as **${nextStatus}**. Players must still verify and finalize their roster in Discord.`
@@ -2116,6 +1729,12 @@ async function handleStringSelect(interaction) {
       return { match, rows: summaryRows.rows };
     });
 
+    const settings = await getGuildSettings(interaction.guildId);
+    if (settings.autoAnnounce && settings.publicChannelId) {
+      await postPublicBoard(client, interaction.guildId, 'standings', published.match.stage_id).catch(() => {});
+    }
+    await refreshPanels(client, interaction.guildId);
+
     const lines = published.rows.map(r =>
       `**#${r.rank}** [${r.tag}] ${r.name} — ${r.kills} kills • ${r.total_points} pts`
     );
@@ -2133,6 +1752,7 @@ async function handleStringSelect(interaction) {
   if (id.startsWith('team:remove_select:')) {
     const teamId = id.slice('team:remove_select:'.length);
     const targetUserId = value;
+    const staffActor = await isStaff(interaction);
 
     await tx(async c => {
       const teamRes = await c.query(
@@ -2142,7 +1762,7 @@ async function handleStringSelect(interaction) {
       const team = teamRes.rows[0];
       if (!team) throw userError('That team no longer exists.');
       if (team.roster_locked) throw userError('Roster is locked.');
-      if (team.captain_discord_id !== interaction.user.id && !isStaff(interaction)) {
+      if (team.captain_discord_id !== interaction.user.id && !staffActor) {
         throw userError('Only the captain or staff can remove members.');
       }
       if (targetUserId === team.captain_discord_id) {
@@ -2176,7 +1796,7 @@ async function handleStringSelect(interaction) {
     const dashboard = await buildTeamDashboard(
       teamId,
       interaction.user.id,
-      isStaff(interaction)
+      staffActor
     );
     return replyEphemeral(interaction, dashboard);
   }
@@ -2202,6 +1822,8 @@ async function handleUserSelect(interaction) {
       throw userError('You cannot invite a bot account.');
     }
 
+    const staffActor = await isStaff(interaction);
+
     const inviteInfo = await tx(async c => {
       const teamRes = await c.query(
         'SELECT * FROM teams WHERE id = $1 FOR UPDATE',
@@ -2210,7 +1832,7 @@ async function handleUserSelect(interaction) {
       const team = teamRes.rows[0];
       if (!team) throw userError('That team no longer exists.');
       if (team.roster_locked) throw userError('Roster is locked.');
-      if (team.captain_discord_id !== interaction.user.id && !isStaff(interaction)) {
+      if (team.captain_discord_id !== interaction.user.id && !staffActor) {
         throw userError('Only the captain or staff can invite members.');
       }
 
@@ -2316,6 +1938,8 @@ async function handleUserSelect(interaction) {
 async function handleModal(interaction) {
   const id = interaction.customId;
 
+  if (await handleStaffAdminModal(interaction, client)) return;
+
   await deferEphemeral(interaction);
 
   if (id === 'modal:verify') {
@@ -2389,8 +2013,11 @@ async function handleModal(interaction) {
     });
 
     await notifyStaff(
+      client,
+      interaction.guildId,
       `Verification submitted by <@${interaction.user.id}>: UID \`${bgmiUid}\` / IGN \`${ign}\`. Use **Verification Queue** to review.`
     );
+    await refreshPanels(client, interaction.guildId);
 
     return replyEphemeral(interaction, {
       content: `✅ Verification submitted for UID \`${bgmiUid}\` / IGN \`${ign}\`. Please wait for staff approval.`
@@ -2460,16 +2087,19 @@ async function handleModal(interaction) {
       return newTeamId;
     });
 
+    await refreshPanels(client, interaction.guildId);
+
     const dashboard = await buildTeamDashboard(
       teamId,
       interaction.user.id,
-      isStaff(interaction)
+      await isStaff(interaction)
     );
     return replyEphemeral(interaction, dashboard);
   }
 
   if (id === 'modal:create_tournament') {
-    if (!await requireStaff(interaction)) return;
+    if (!await requireAdmin(interaction)) return;
+    const settings = await getGuildSettings(interaction.guildId);
 
     const name = interaction.fields.getTextInputValue('name').trim();
     const teamSize = intField(interaction.fields.getTextInputValue('team_size'), 'Players per team', 1, 8);
@@ -2510,7 +2140,7 @@ async function handleModal(interaction) {
         `INSERT INTO stages (
            id, tournament_id, round_number, name, status, teams_per_match, matches_per_day
          ) VALUES ($1, $2, 1, $3, 'ACTIVE', $4, $5)`,
-        [stageId, tournamentId, firstStageName, config.teamsPerMatch, config.matchesPerDay]
+        [stageId, tournamentId, firstStageName, settings.teamsPerMatch, settings.matchesPerDay]
       );
 
       await audit(
@@ -2529,6 +2159,8 @@ async function handleModal(interaction) {
       return { tournamentId, stageId };
     });
 
+    await refreshPanels(client, interaction.guildId);
+
     return replyEphemeral(interaction, {
       embeds: [
         embed(
@@ -2541,6 +2173,7 @@ async function handleModal(interaction) {
 
   if (id === 'modal:generate_plan') {
     if (!await requireStaff(interaction)) return;
+    const settings = await getGuildSettings(interaction.guildId);
 
     const dayDate = interaction.fields.getTextInputValue('day_date').trim();
     const startTime = interaction.fields.getTextInputValue('start_time').trim();
@@ -2552,7 +2185,7 @@ async function handleModal(interaction) {
       throw userError('Mode must be FIXED or SPLIT.');
     }
 
-    const startDt = parseDateTime(dayDate, startTime);
+    const startDt = parseDateTime(dayDate, startTime, settings.timezone);
     const normalizedDayDate = startDt.toISODate();
 
     const plan = await tx(async c => {
@@ -2696,8 +2329,10 @@ async function handleModal(interaction) {
       return { stage, eligibleCount: eligibleTeams.length, createdMatches };
     });
 
+    await refreshPanels(client, interaction.guildId);
+
     const lines = plan.createdMatches.slice(0, 15).map(m =>
-      `• M${m.matchNumber} Lobby ${m.lobbyName} — ${m.teamCount} teams — ${formatWhen(m.scheduledAt)}`
+      `• M${m.matchNumber} Lobby ${m.lobbyName} — ${m.teamCount} teams — ${formatWhen(m.scheduledAt, settings.timezone)}`
     );
     if (plan.createdMatches.length > 15) {
       lines.push(`…and ${plan.createdMatches.length - 15} more draft matches.`);
@@ -2715,6 +2350,7 @@ async function handleModal(interaction) {
 
   if (id === 'modal:publish_schedule') {
     if (!await requireStaff(interaction)) return;
+    const settings = await getGuildSettings(interaction.guildId);
 
     const dayDate = interaction.fields.getTextInputValue('day_date').trim();
     const confirm = interaction.fields.getTextInputValue('confirm').trim().toUpperCase();
@@ -2723,7 +2359,7 @@ async function handleModal(interaction) {
       throw userError('Type PUBLISH in the confirmation box to publish the schedule.');
     }
 
-    const parsedDate = DateTime.fromISO(dayDate, { zone: config.timezone });
+    const parsedDate = DateTime.fromISO(dayDate, { zone: settings.timezone });
     if (!parsedDate.isValid) {
       throw userError('Use date format YYYY-MM-DD, for example 2026-12-05.');
     }
@@ -2760,8 +2396,13 @@ async function handleModal(interaction) {
       return res.rows.sort((a, b) => a.match_number - b.match_number || a.lobby_name.localeCompare(b.lobby_name));
     });
 
+    if (settings.autoAnnounce && settings.publicChannelId) {
+      await postPublicBoard(client, interaction.guildId, 'schedule', normalizedDayDate).catch(() => {});
+    }
+    await refreshPanels(client, interaction.guildId);
+
     const lines = publishedMatches.slice(0, 15).map(m =>
-      `• M${m.match_number} Lobby ${m.lobby_name} — ${formatWhen(m.scheduled_at)}`
+      `• M${m.match_number} Lobby ${m.lobby_name} — ${formatWhen(m.scheduled_at, settings.timezone)}`
     );
 
     return replyEphemeral(interaction, {
@@ -2775,7 +2416,8 @@ async function handleModal(interaction) {
   }
 
   if (id === 'modal:advance_bracket') {
-    if (!await requireStaff(interaction)) return;
+    if (!await requireAdmin(interaction)) return;
+    const settings = await getGuildSettings(interaction.guildId);
 
     const topN = intField(interaction.fields.getTextInputValue('top_n'), 'Teams qualifying', 1, 500);
     const nextStageName = interaction.fields.getTextInputValue('next_stage_name').trim();
@@ -2908,6 +2550,7 @@ async function handleModal(interaction) {
       );
 
       return {
+        previousStageId: stage.id,
         previousStageName: stage.name,
         nextStageName,
         nextRound,
@@ -2917,6 +2560,10 @@ async function handleModal(interaction) {
     });
 
     scheduleOutboxKick();
+    if (settings.autoAnnounce && settings.publicChannelId) {
+      await postPublicBoard(client, interaction.guildId, 'brackets', summary.previousStageId).catch(() => {});
+    }
+    await refreshPanels(client, interaction.guildId);
 
     return replyEphemeral(interaction, {
       embeds: [
@@ -2979,6 +2626,8 @@ async function handleModal(interaction) {
       return match;
     });
 
+    await refreshPanels(client, interaction.guildId);
+
     return replyEphemeral(interaction, {
       content: `✅ Saved lobby credentials for **M${updatedMatch.match_number} • Lobby ${updatedMatch.lobby_name}** (Room ID \`${roomId}\`; password redacted from audit logs).`
     });
@@ -2986,6 +2635,7 @@ async function handleModal(interaction) {
 
   if (id.startsWith('modal:upload_results:')) {
     if (!await requireStaff(interaction)) return;
+    const settings = await getGuildSettings(interaction.guildId);
 
     const matchId = id.slice('modal:upload_results:'.length);
     const csv = interaction.fields.getTextInputValue('csv');
@@ -3022,7 +2672,7 @@ async function handleModal(interaction) {
         assignedRes.rows.map(t => [t.tag.toUpperCase(), t.id])
       );
 
-      const parsedRows = parseResultCsv(csv, teamByTag);
+      const parsedRows = parseResultCsv(csv, teamByTag, settings);
 
       await c.query(
         `DELETE FROM results WHERE match_id = $1 AND status = 'DRAFT'`,
@@ -3063,6 +2713,8 @@ async function handleModal(interaction) {
       return { match, rows: parsedRows.sort((a, b) => a.rank - b.rank) };
     });
 
+    await refreshPanels(client, interaction.guildId);
+
     const lines = preview.rows.map(r =>
       `#${r.rank} [${r.tag}] — ${r.kills} kills (${r.placementPoints} + ${r.killPoints} = **${r.totalPoints} pts**)`
     );
@@ -3088,6 +2740,8 @@ client.on(Events.InteractionCreate, async interaction => {
       await handleButton(interaction);
     } else if (interaction.isStringSelectMenu()) {
       await handleStringSelect(interaction);
+    } else if (interaction.isChannelSelectMenu() || interaction.isRoleSelectMenu()) {
+      await handleStaffAdminSelect(interaction, client);
     } else if (interaction.isUserSelectMenu()) {
       await handleUserSelect(interaction);
     } else if (interaction.isModalSubmit()) {
@@ -3172,8 +2826,11 @@ app.post('/webhooks/forms', express.raw({ type: '*/*' }), async (req, res) => {
 
     if (inserted.length) {
       await notifyStaff(
+        client,
+        config.guildId,
         `New Google Forms registration queued (\`${responseId || inserted[0].id}\`, token \`${token || 'none'}\`). Use **Import Queue** to review.`
       );
+      await refreshPanels(client, config.guildId);
     }
 
     return res.json({ ok: true, deduplicated: inserted.length === 0 });

@@ -22,4 +22,8 @@ Run through these checks in your test Discord server once the bot is running and
 - [ ] **Results & Standings Visibility**: Players click **My Results** and **Standings** and see only published values (no draft results).
 - [ ] **Advance Bracket**: Staff clicks **Advance Bracket**, enters top N and next stage name, types `ADVANCE`, and confirms `QUALIFIED` / `ELIMINATED` rows are created and roles are synced.
 - [ ] **Eliminated Account Permissions**: Eliminated test account can view **Brackets** but cannot open active lobby cards.
+- [ ] **Two-Tier Permissions**: A Mod-only user (`STAFF_ROLE_ID` without `Manage Server`) can approve verifications, generate/publish schedules, and upload/publish results, while Admin-only buttons (`Bot Settings`, `Manage Teams`, `Edit Matches`, `Amend Results`, `Advance Bracket`) are blocked cleanly.
+- [ ] **In-Discord Bot Settings**: Admin configures **Staff Channel**, **Public Announcements Channel**, **Roles**, **Scoring**, and **Auto-Post** via **Bot Settings (Admin)** without restarting containers.
+- [ ] **Full Brackets & Public Boards**: Staff clicks **View Brackets** to inspect lobby/team assignments (including `DRAFT` lobbies) and posts **Brackets** / **Schedule** / **Standings** to the public channel.
+- [ ] **Team & Match/Result Overrides**: Admin tests **Manage Teams** (Unlock Roster -> Remove Member / Disband Team / Verify Override), **Edit Matches** (Reschedule / Delete), and **Amend Results** (overwrite published score with `AMEND` + audit entry).
 - [ ] **Webhook Idempotency**: Sending a duplicate Google Forms `responseId` to `POST /webhooks/forms` returns `200` and does not create a second `pending_registrations` row.

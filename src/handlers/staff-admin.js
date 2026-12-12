@@ -1,0 +1,1198 @@
+import {
+  ButtonStyle,
+  ChannelSelectMenuBuilder,
+  ChannelType,
+  RoleSelectMenuBuilder,
+  StringSelectMenuBuilder,
+  TextInputStyle
+} from 'discord.js';
+import { DateTime } from 'luxon';
+
+import { one, q, tx, audit, enqueue } from '../db.js';
+import { getGuildSettings, upsertGuildSettings } from '../settings.js';
+import {
+  activeStage,
+  btn,
+  deferEphemeral,
+  embed,
+  formatWhen,
+  intField,
+  makeModal,
+  parseDateTime,
+  parseResultCsv,
+  replyEphemeral,
+  requireAdmin,
+  requireStaff,
+  requireStage,
+  requireTournament,
+  row,
+  text,
+  truncate,
+  userError
+} from '../shared.js';
+import { buildBracketsOverview, postPublicBoard } from '../ui/brackets.js';
+import { buildStaffGuidePayload, buildPlayerGuidePayload, refreshPanels } from '../ui/panels.js';
+
+function roleLabel(roleId) {
+  return roleId ? `<@&${roleId}>` : '_Not set_';
+}
+
+function channelLabel(channelId) {
+  return channelId ? `<#${channelId}>` : '_Not set_';
+}
+
+async function buildSettingsPayload(guildId) {
+  const s = await getGuildSettings(guildId);
+
+  const info = embed(
+    'Bot Settings (Admin)',
+    'Changes take effect immediately and are saved in PostgreSQL (no restart required).',
+    0xf0b232
+  ).addFields(
+    {
+      name: 'Channels & Auto-Post',
+      value: [
+        `Staff Channel: ${channelLabel(s.staffChannelId)}`,
+        `Public Announcements: ${channelLabel(s.publicChannelId)}`,
+        `Auto-Post Schedule/Standings/Brackets: **${s.autoAnnounce ? 'ON' : 'OFF'}**`
+      ].join('\n'),
+      inline: false
+    },
+    {
+      name: 'Discord Roles',
+      value: [
+        `Staff (Mod): ${roleLabel(s.staffRoleId)}`,
+        `Verified: ${roleLabel(s.verifiedRoleId)}`,
+        `Qualified: ${roleLabel(s.qualifiedRoleId)}`,
+        `Eliminated: ${roleLabel(s.eliminatedRoleId)}`,
+        `Bracket Viewer: ${roleLabel(s.bracketViewerRoleId)}`
+      ].join('\n'),
+      inline: false
+    },
+    {
+      name: 'Defaults & Scoring',
+      value: [
+        `Timezone: \`${s.timezone}\` • Nickname Policy: \`${s.nicknamePolicy}\``,
+        `Team Size: **${s.teamSize}** + **${s.maxSubs}** sub(s) • Teams/Match: **${s.teamsPerMatch}** • Matches/Day: **${s.matchesPerDay}**`,
+        `Kill Points: **${s.killPointsPerKill}**/kill • Placement: \`${s.placementPoints.join(',')}\``
+      ].join('\n'),
+      inline: false
+    }
+  );
+
+  const staffChanSelect = new ChannelSelectMenuBuilder()
+    .setCustomId('settings:channel:staff')
+    .setPlaceholder('Set Staff Channel (reminders & warnings)')
+    .setChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+    .setMinValues(1)
+    .setMaxValues(1);
+
+  const publicChanSelect = new ChannelSelectMenuBuilder()
+    .setCustomId('settings:channel:public')
+    .setPlaceholder('Set Public Announcements / Brackets Channel')
+    .setChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+    .setMinValues(1)
+    .setMaxValues(1);
+
+  return {
+    embeds: [info],
+    components: [
+      row(staffChanSelect),
+      row(publicChanSelect),
+      row(
+        btn('settings:roles_page:1', 'Configure Roles', ButtonStyle.Primary),
+        btn('settings:rules_modal', 'Edit Rules & Defaults'),
+        btn('settings:scoring_modal', 'Edit Scoring'),
+        btn('settings:toggle_auto', s.autoAnnounce ? 'Auto-Post: ON' : 'Auto-Post: OFF', s.autoAnnounce ? ButtonStyle.Success : ButtonStyle.Secondary)
+      )
+    ]
+  };
+}
+
+async function buildSettingsRolesPayload(guildId, page = 1) {
+  const s = await getGuildSettings(guildId);
+  const info = embed(
+    `Configure Discord Roles (Page ${page}/2)`,
+    [
+      `Staff (Mod): ${roleLabel(s.staffRoleId)}`,
+      `Verified: ${roleLabel(s.verifiedRoleId)}`,
+      `Qualified: ${roleLabel(s.qualifiedRoleId)}`,
+      `Eliminated: ${roleLabel(s.eliminatedRoleId)}`,
+      `Bracket Viewer: ${roleLabel(s.bracketViewerRoleId)}`
+    ].join('\n'),
+    0xf0b232
+  );
+
+  if (page === 1) {
+    return {
+      embeds: [info],
+      components: [
+        row(new RoleSelectMenuBuilder().setCustomId('settings:role:staff').setPlaceholder('Select Staff (Mod) Role')),
+        row(new RoleSelectMenuBuilder().setCustomId('settings:role:verified').setPlaceholder('Select Verified Role')),
+        row(new RoleSelectMenuBuilder().setCustomId('settings:role:qualified').setPlaceholder('Select Qualified Role')),
+        row(new RoleSelectMenuBuilder().setCustomId('settings:role:eliminated').setPlaceholder('Select Eliminated Role')),
+        row(
+          btn('settings:roles_page:2', 'Bracket Viewer Role →', ButtonStyle.Primary),
+          btn('settings:back', '← Back to Settings')
+        )
+      ]
+    };
+  }
+
+  return {
+    embeds: [info],
+    components: [
+      row(new RoleSelectMenuBuilder().setCustomId('settings:role:bracket_viewer').setPlaceholder('Select Bracket Viewer Role')),
+      row(
+        btn('settings:roles_page:1', '← Roles Page 1'),
+        btn('settings:back', '← Back to Settings', ButtonStyle.Primary)
+      )
+    ]
+  };
+}
+
+async function buildAdminTeamPayload(teamId) {
+  const team = await one('SELECT * FROM teams WHERE id = $1', [teamId]);
+  if (!team) throw userError('That team no longer exists.');
+
+  const members = await q(
+    `SELECT tm.*, p.ign, p.bgmi_uid, p.verification_status
+     FROM team_members tm
+     LEFT JOIN players p
+       ON p.guild_id = $2
+      AND p.discord_user_id = tm.discord_user_id
+     WHERE tm.team_id = $1
+     ORDER BY tm.joined_at`,
+    [teamId, team.guild_id]
+  );
+
+  const rosterLines = members.length
+    ? members.map(m =>
+        `• <@${m.discord_user_id}> — \`${m.bgmi_uid || 'NO UID'}\` / \`${m.ign || 'NO IGN'}\` — **${m.verification_status || 'UNVERIFIED'}** (${m.role})`
+      )
+    : ['No members.'];
+
+  const info = embed(
+    `Manage Team — ${team.name} [${team.tag}]`,
+    [
+      `Status: **${team.status}** • Locked: **${team.roster_locked ? 'YES' : 'NO'}**`,
+      `Captain: <@${team.captain_discord_id}> • Team Role: ${team.role_id ? `<@&${team.role_id}>` : '_None_'}`
+    ].join('\n'),
+    0xf0b232
+  ).addFields({
+    name: `Members (${members.length})`,
+    value: truncate(rosterLines.join('\n'), 1024)
+  });
+
+  const actionButtons = [];
+  if (team.roster_locked) {
+    actionButtons.push(btn(`admin:team_unlock:${team.id}`, 'Unlock Roster', ButtonStyle.Primary));
+  } else if (members.length) {
+    actionButtons.push(btn(`admin:team_remove_prompt:${team.id}`, 'Remove Member'));
+  }
+  actionButtons.push(btn(`admin:team_disband_prompt:${team.id}`, 'Disband Team', ButtonStyle.Danger));
+  actionButtons.push(btn('s:manage_teams', '← All Teams'));
+
+  return { embeds: [info], components: [row(...actionButtons)] };
+}
+
+async function buildAdminMatchPayload(matchId, timezone) {
+  const match = await one(
+    `SELECT m.*, s.name AS stage_name,
+            (SELECT COUNT(*)::int FROM match_teams mt WHERE mt.match_id = m.id) AS team_count,
+            (SELECT COUNT(*)::int FROM results r WHERE r.match_id = m.id AND r.status = 'PUBLISHED') AS pub_results
+     FROM matches m
+     JOIN stages s ON s.id = m.stage_id
+     WHERE m.id = $1`,
+    [matchId]
+  );
+  if (!match) throw userError('That match no longer exists.');
+
+  const info = embed(
+    `Edit Match — M${match.match_number} Lobby ${match.lobby_name}`,
+    [
+      `Stage: **${match.stage_name}** • Status: **${match.status}**`,
+      `When: ${formatWhen(match.scheduled_at, timezone)}`,
+      `Assigned Teams: **${match.team_count}** • Published Results: **${match.pub_results}**`,
+      `Room ID: ${match.room_id ? `\`${match.room_id}\`` : '_Not set_'}`
+    ].join('\n'),
+    0xf0b232
+  );
+
+  return {
+    embeds: [info],
+    components: [
+      row(
+        btn(`admin:match_reschedule:${match.id}`, 'Reschedule Time', ButtonStyle.Primary),
+        btn(`admin:match_delete_prompt:${match.id}`, 'Delete Match', ButtonStyle.Danger, match.pub_results > 0),
+        btn('s:edit_matches', '← Back to Matches')
+      )
+    ]
+  };
+}
+
+/**
+ * Handle buttons belonging to new Staff/Admin management & guide flows.
+ * Returns true if handled.
+ */
+export async function handleStaffAdminButton(interaction, client) {
+  const id = interaction.customId;
+
+  /* Modals that must NOT defer first */
+  if (id === 'settings:rules_modal') {
+    if (!await requireAdmin(interaction)) return true;
+    const s = await getGuildSettings(interaction.guildId);
+    const modal = makeModal('modal:settings_rules', 'Edit Rules & Defaults', [
+      row(text('timezone', 'Timezone (IANA)', TextInputStyle.Short, { value: s.timezone, maxLength: 50 })),
+      row(text('team_size', 'Players per team (1-8)', TextInputStyle.Short, { value: s.teamSize, maxLength: 2 })),
+      row(text('max_subs', 'Max substitutes (0-4)', TextInputStyle.Short, { value: s.maxSubs, maxLength: 2 })),
+      row(text('lobby_defaults', 'Teams/match,Matches/day (e.g. 20,3)', TextInputStyle.Short, {
+        value: `${s.teamsPerMatch},${s.matchesPerDay}`,
+        maxLength: 10
+      })),
+      row(text('nickname_policy', 'Nickname policy (TAG_IGN or IGN)', TextInputStyle.Short, {
+        value: s.nicknamePolicy,
+        maxLength: 10
+      }))
+    ]);
+    await interaction.showModal(modal);
+    return true;
+  }
+
+  if (id === 'settings:scoring_modal') {
+    if (!await requireAdmin(interaction)) return true;
+    const s = await getGuildSettings(interaction.guildId);
+    const modal = makeModal('modal:settings_scoring', 'Edit Scoring Rules', [
+      row(text('kill_points', 'Points per kill', TextInputStyle.Short, {
+        value: s.killPointsPerKill,
+        maxLength: 3
+      })),
+      row(text('placement_points', 'Placement points CSV (Rank 1..20)', TextInputStyle.Paragraph, {
+        value: s.placementPoints.join(','),
+        maxLength: 250
+      }))
+    ]);
+    await interaction.showModal(modal);
+    return true;
+  }
+
+  if (id === 'admin:team_search_modal') {
+    if (!await requireAdmin(interaction)) return true;
+    const modal = makeModal('modal:admin_team_search', 'Find Team by Tag', [
+      row(text('tag', 'Team tag', TextInputStyle.Short, { maxLength: 8, placeholder: 'ABCD' }))
+    ]);
+    await interaction.showModal(modal);
+    return true;
+  }
+
+  if (id === 'admin:verify_override_modal') {
+    if (!await requireAdmin(interaction)) return true;
+    const modal = makeModal('modal:admin_verify_override', 'Override Player Verification', [
+      row(text('user_id', 'Discord User ID (digits)', TextInputStyle.Short, { maxLength: 25 })),
+      row(text('status', 'Status: VERIFIED, REJECTED, or PENDING', TextInputStyle.Short, {
+        value: 'VERIFIED',
+        maxLength: 12
+      }))
+    ]);
+    await interaction.showModal(modal);
+    return true;
+  }
+
+  if (id.startsWith('admin:match_reschedule:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const matchId = id.slice('admin:match_reschedule:'.length);
+    const match = await one('SELECT * FROM matches WHERE id = $1', [matchId]);
+    if (!match) throw userError('That match no longer exists.');
+    const settings = await getGuildSettings(interaction.guildId);
+    const dt = DateTime.fromJSDate(new Date(match.scheduled_at), { zone: 'utc' }).setZone(settings.timezone);
+    const modal = makeModal(`modal:match_reschedule:${matchId}`, 'Reschedule Match', [
+      row(text('day_date', 'Date YYYY-MM-DD', TextInputStyle.Short, { value: dt.toISODate(), maxLength: 10 })),
+      row(text('start_time', 'Time HH:mm (24h)', TextInputStyle.Short, { value: dt.toFormat('HH:mm'), maxLength: 5 }))
+    ]);
+    await interaction.showModal(modal);
+    return true;
+  }
+
+  const handledButtons = [
+    'm:guide',
+    's:guide',
+    's:refresh',
+    's:brackets',
+    's:settings',
+    'settings:back',
+    'settings:toggle_auto',
+    's:manage_teams',
+    's:edit_matches',
+    's:amend_results',
+    's:post_public'
+  ];
+  const handledPrefixes = [
+    'settings:roles_page:',
+    'brackets:post_public:',
+    'brackets:refresh_staff:',
+    'admin:team_unlock:',
+    'admin:team_remove_prompt:',
+    'admin:team_disband_prompt:',
+    'admin:team_disband_confirm:',
+    'admin:match_delete_prompt:',
+    'admin:match_delete_confirm:',
+    'public:post:'
+  ];
+
+  if (!handledButtons.includes(id) && !handledPrefixes.some(p => id.startsWith(p))) {
+    return false;
+  }
+
+  await deferEphemeral(interaction);
+
+  if (id === 'm:guide') {
+    await replyEphemeral(interaction, buildPlayerGuidePayload());
+    return true;
+  }
+
+  if (id === 's:guide') {
+    if (!await requireStaff(interaction)) return true;
+    await replyEphemeral(interaction, buildStaffGuidePayload());
+    return true;
+  }
+
+  if (id === 's:refresh') {
+    if (!await requireStaff(interaction)) return true;
+    await refreshPanels(client, interaction.guildId);
+    await replyEphemeral(interaction, { content: '✅ Panels refreshed with live database counts.' });
+    return true;
+  }
+
+  if (id === 's:brackets') {
+    if (!await requireStaff(interaction)) return true;
+    const payload = await buildBracketsOverview(interaction.guildId, interaction.user.id, { staffView: true });
+    await replyEphemeral(interaction, payload);
+    return true;
+  }
+
+  if (id.startsWith('brackets:refresh_staff:')) {
+    if (!await requireStaff(interaction)) return true;
+    const stageId = id.slice('brackets:refresh_staff:'.length);
+    const payload = await buildBracketsOverview(interaction.guildId, interaction.user.id, { stageId, staffView: true });
+    await replyEphemeral(interaction, payload);
+    return true;
+  }
+
+  if (id.startsWith('brackets:post_public:')) {
+    if (!await requireStaff(interaction)) return true;
+    const stageId = id.slice('brackets:post_public:'.length);
+    const result = await postPublicBoard(client, interaction.guildId, 'brackets', stageId);
+    await replyEphemeral(interaction, {
+      content: result.sent
+        ? `✅ Posted Brackets board to <#${result.channelId}>.`
+        : `⚠️ ${result.reason}`
+    });
+    return true;
+  }
+
+  if (id === 's:settings' || id === 'settings:back') {
+    if (!await requireAdmin(interaction)) return true;
+    await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
+    return true;
+  }
+
+  if (id.startsWith('settings:roles_page:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const page = Number(id.slice('settings:roles_page:'.length)) === 2 ? 2 : 1;
+    await replyEphemeral(interaction, await buildSettingsRolesPayload(interaction.guildId, page));
+    return true;
+  }
+
+  if (id === 'settings:toggle_auto') {
+    if (!await requireAdmin(interaction)) return true;
+    const current = await getGuildSettings(interaction.guildId);
+    await upsertGuildSettings(interaction.guildId, { autoAnnounce: !current.autoAnnounce }, interaction.user.id);
+    await refreshPanels(client, interaction.guildId);
+    await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
+    return true;
+  }
+
+  if (id === 's:post_public') {
+    if (!await requireStaff(interaction)) return true;
+    const settings = await getGuildSettings(interaction.guildId);
+    const info = embed(
+      'Post Public Board',
+      settings.publicChannelId
+        ? `Configured Public Channel: <#${settings.publicChannelId}>\nChoose a board to post there (or post directly into this channel):`
+        : 'No Public Channel is configured in **Bot Settings** yet. You can still post directly into this channel:'
+    );
+
+    const rows = [];
+    if (settings.publicChannelId) {
+      rows.push(
+        row(
+          btn('public:post:schedule:configured', 'Post Schedule (Public Ch)', ButtonStyle.Primary),
+          btn('public:post:standings:configured', 'Post Standings (Public Ch)', ButtonStyle.Primary),
+          btn('public:post:brackets:configured', 'Post Brackets (Public Ch)', ButtonStyle.Success)
+        )
+      );
+    }
+    rows.push(
+      row(
+        btn('public:post:schedule:here', 'Post Schedule Here'),
+        btn('public:post:standings:here', 'Post Standings Here'),
+        btn('public:post:brackets:here', 'Post Brackets Here')
+      )
+    );
+
+    await replyEphemeral(interaction, { embeds: [info], components: rows });
+    return true;
+  }
+
+  if (id.startsWith('public:post:')) {
+    if (!await requireStaff(interaction)) return true;
+    const [, , kind, target] = id.split(':');
+    const overrideChannelId = target === 'here' ? interaction.channelId : null;
+    const result = await postPublicBoard(client, interaction.guildId, kind, null, overrideChannelId);
+    await replyEphemeral(interaction, {
+      content: result.sent
+        ? `✅ Posted **${kind}** board to <#${result.channelId}>.`
+        : `⚠️ ${result.reason}`
+    });
+    return true;
+  }
+
+  if (id === 's:manage_teams') {
+    if (!await requireAdmin(interaction)) return true;
+    const tournament = await requireTournament(interaction.guildId);
+    const teams = await q(
+      `SELECT t.*, COUNT(tm.discord_user_id)::int AS member_count
+       FROM teams t
+       LEFT JOIN team_members tm ON tm.team_id = t.id
+       WHERE t.tournament_id = $1
+       GROUP BY t.id
+       ORDER BY t.roster_locked DESC, t.created_at DESC
+       LIMIT 25`,
+      [tournament.id]
+    );
+
+    const components = [];
+    if (teams.length) {
+      components.push(
+        row(
+          new StringSelectMenuBuilder()
+            .setCustomId('admin:team_select')
+            .setPlaceholder('Choose a team to inspect or manage')
+            .setMinValues(1)
+            .setMaxValues(1)
+            .addOptions(
+              teams.map(t => ({
+                label: truncate(`[${t.tag}] ${t.name} (${t.roster_locked ? 'LOCKED' : 'DRAFT'})`, 100),
+                value: t.id,
+                description: `${t.member_count} member(s)`
+              }))
+            )
+        )
+      );
+    }
+
+    components.push(
+      row(
+        btn('admin:team_search_modal', 'Find Team by Tag', ButtonStyle.Primary),
+        btn('admin:verify_override_modal', 'Override Player Verification')
+      )
+    );
+
+    await replyEphemeral(interaction, {
+      embeds: [
+        embed(
+          `Team & Roster Manager — ${tournament.name}`,
+          teams.length
+            ? `Showing **${teams.length}** team(s). Pick one below or search by tag.`
+            : 'No teams registered yet. You can still override a player verification below.',
+          0xf0b232
+        )
+      ],
+      components
+    });
+    return true;
+  }
+
+  if (id.startsWith('admin:team_unlock:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const teamId = id.slice('admin:team_unlock:'.length);
+    await tx(async c => {
+      const teamRes = await c.query('SELECT * FROM teams WHERE id = $1 FOR UPDATE', [teamId]);
+      const team = teamRes.rows[0];
+      if (!team) throw userError('That team no longer exists.');
+      if (!team.roster_locked) throw userError('This team is already unlocked.');
+
+      await c.query(
+        `UPDATE teams
+         SET roster_locked = FALSE, status = 'DRAFT', locked_at = NULL, locked_by = NULL
+         WHERE id = $1`,
+        [teamId]
+      );
+      await c.query('DELETE FROM roster_snapshots WHERE team_id = $1', [teamId]);
+      await audit(
+        {
+          guildId: interaction.guildId,
+          actorId: interaction.user.id,
+          action: 'TEAM_UNLOCKED',
+          entityType: 'team',
+          entityId: teamId,
+          before: { rosterLocked: true, status: team.status },
+          after: { rosterLocked: false, status: 'DRAFT' }
+        },
+        c
+      );
+    });
+    await refreshPanels(client, interaction.guildId);
+    await replyEphemeral(interaction, await buildAdminTeamPayload(teamId));
+    return true;
+  }
+
+  if (id.startsWith('admin:team_remove_prompt:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const teamId = id.slice('admin:team_remove_prompt:'.length);
+    const team = await one('SELECT * FROM teams WHERE id = $1', [teamId]);
+    if (!team) throw userError('Team not found.');
+    if (team.roster_locked) throw userError('Unlock the roster first before removing a member.');
+
+    const members = await q(
+      `SELECT tm.discord_user_id, tm.role, p.ign
+       FROM team_members tm
+       LEFT JOIN players p ON p.guild_id = $2 AND p.discord_user_id = tm.discord_user_id
+       WHERE tm.team_id = $1 AND tm.discord_user_id <> $3`,
+      [teamId, team.guild_id, team.captain_discord_id]
+    );
+    if (!members.length) throw userError('Only the captain is on this team (disband the team instead).');
+
+    await replyEphemeral(interaction, {
+      content: `Select a member to remove from **[${team.tag}] ${team.name}**:`,
+      components: [
+        row(
+          new StringSelectMenuBuilder()
+            .setCustomId(`admin:team_remove_select:${teamId}`)
+            .setPlaceholder('Choose member to remove')
+            .setMinValues(1)
+            .setMaxValues(1)
+            .addOptions(
+              members.map(m => ({
+                label: truncate(m.ign ? `${m.ign} (${m.role})` : `User ${m.discord_user_id}`, 100),
+                value: m.discord_user_id,
+                description: `Discord ID ${m.discord_user_id}`
+              }))
+            )
+        )
+      ]
+    });
+    return true;
+  }
+
+  if (id.startsWith('admin:team_disband_prompt:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const teamId = id.slice('admin:team_disband_prompt:'.length);
+    const team = await one('SELECT * FROM teams WHERE id = $1', [teamId]);
+    if (!team) throw userError('Team not found.');
+
+    await replyEphemeral(interaction, {
+      embeds: [
+        embed(
+          'Confirm Disband Team',
+          `This permanently deletes **[${team.tag}] ${team.name}**, removes all roster entries, and deletes its Discord team role if present.`,
+          0xf23f43
+        )
+      ],
+      components: [
+        row(
+          btn(`admin:team_disband_confirm:${teamId}`, 'Confirm Disband', ButtonStyle.Danger),
+          btn('s:manage_teams', 'Cancel')
+        )
+      ]
+    });
+    return true;
+  }
+
+  if (id.startsWith('admin:team_disband_confirm:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const teamId = id.slice('admin:team_disband_confirm:'.length);
+    const deletedTeam = await tx(async c => {
+      const teamRes = await c.query('SELECT * FROM teams WHERE id = $1 FOR UPDATE', [teamId]);
+      const team = teamRes.rows[0];
+      if (!team) throw userError('Team already deleted.');
+
+      await c.query('DELETE FROM teams WHERE id = $1', [teamId]);
+      await audit(
+        {
+          guildId: interaction.guildId,
+          actorId: interaction.user.id,
+          action: 'TEAM_DISBANDED',
+          entityType: 'team',
+          entityId: teamId,
+          before: { tag: team.tag, name: team.name, captain: team.captain_discord_id }
+        },
+        c
+      );
+      return team;
+    });
+
+    if (deletedTeam.role_id && interaction.guild) {
+      await interaction.guild.roles.delete(deletedTeam.role_id, 'Team disbanded by admin').catch(() => {});
+    }
+
+    await refreshPanels(client, interaction.guildId);
+    await replyEphemeral(interaction, {
+      content: `✅ Disbanded team **[${deletedTeam.tag}] ${deletedTeam.name}**.`
+    });
+    return true;
+  }
+
+  if (id === 's:edit_matches') {
+    if (!await requireAdmin(interaction)) return true;
+    const settings = await getGuildSettings(interaction.guildId);
+    const tournament = await requireTournament(interaction.guildId);
+    const stage = await requireStage(tournament.id);
+
+    const matches = await q(
+      `SELECT * FROM matches
+       WHERE stage_id = $1
+       ORDER BY day_date, match_number, lobby_name
+       LIMIT 25`,
+      [stage.id]
+    );
+
+    if (!matches.length) {
+      await replyEphemeral(interaction, { content: 'No matches created in the active stage yet.' });
+      return true;
+    }
+
+    await replyEphemeral(interaction, {
+      embeds: [embed(`Edit Matches — ${stage.name}`, 'Select a match to reschedule or delete.', 0xf0b232)],
+      components: [
+        row(
+          new StringSelectMenuBuilder()
+            .setCustomId('admin:match_select')
+            .setPlaceholder('Choose a match')
+            .setMinValues(1)
+            .setMaxValues(1)
+            .addOptions(
+              matches.map(m => ({
+                label: truncate(`M${m.match_number} Lobby ${m.lobby_name} (${m.status})`, 100),
+                value: m.id,
+                description: truncate(formatWhen(m.scheduled_at, settings.timezone), 100)
+              }))
+            )
+        )
+      ]
+    });
+    return true;
+  }
+
+  if (id.startsWith('admin:match_delete_prompt:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const matchId = id.slice('admin:match_delete_prompt:'.length);
+    const match = await one('SELECT * FROM matches WHERE id = $1', [matchId]);
+    if (!match) throw userError('Match not found.');
+
+    await replyEphemeral(interaction, {
+      embeds: [
+        embed(
+          'Confirm Delete Match',
+          `Delete **M${match.match_number} Lobby ${match.lobby_name}** (${match.status})? This cannot be undone.`,
+          0xf23f43
+        )
+      ],
+      components: [
+        row(
+          btn(`admin:match_delete_confirm:${matchId}`, 'Confirm Delete', ButtonStyle.Danger),
+          btn('s:edit_matches', 'Cancel')
+        )
+      ]
+    });
+    return true;
+  }
+
+  if (id.startsWith('admin:match_delete_confirm:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const matchId = id.slice('admin:match_delete_confirm:'.length);
+    const deleted = await tx(async c => {
+      const matchRes = await c.query('SELECT * FROM matches WHERE id = $1 FOR UPDATE', [matchId]);
+      const match = matchRes.rows[0];
+      if (!match) throw userError('Match already deleted.');
+
+      const pubRes = await c.query(
+        `SELECT COUNT(*)::int AS cnt FROM results WHERE match_id = $1 AND status = 'PUBLISHED'`,
+        [matchId]
+      );
+      if (pubRes.rows[0].cnt > 0) {
+        throw userError('Cannot delete a match that already has published results.');
+      }
+
+      await c.query('DELETE FROM matches WHERE id = $1', [matchId]);
+      await audit(
+        {
+          guildId: interaction.guildId,
+          actorId: interaction.user.id,
+          action: 'MATCH_DELETED',
+          entityType: 'match',
+          entityId: matchId,
+          before: { matchNumber: match.match_number, lobbyName: match.lobby_name, status: match.status }
+        },
+        c
+      );
+      return match;
+    });
+
+    await refreshPanels(client, interaction.guildId);
+    await replyEphemeral(interaction, {
+      content: `✅ Deleted match **M${deleted.match_number} • Lobby ${deleted.lobby_name}**.`
+    });
+    return true;
+  }
+
+  if (id === 's:amend_results') {
+    if (!await requireAdmin(interaction)) return true;
+    const settings = await getGuildSettings(interaction.guildId);
+    const tournament = await requireTournament(interaction.guildId);
+    const stage = await requireStage(tournament.id);
+
+    const matches = await q(
+      `SELECT DISTINCT m.*
+       FROM results r
+       JOIN matches m ON m.id = r.match_id
+       WHERE m.stage_id = $1 AND r.status = 'PUBLISHED'
+       ORDER BY m.scheduled_at
+       LIMIT 25`,
+      [stage.id]
+    );
+
+    if (!matches.length) {
+      await replyEphemeral(interaction, { content: 'No published results found in the active stage yet.' });
+      return true;
+    }
+
+    await replyEphemeral(interaction, {
+      embeds: [
+        embed(
+          'Amend Published Results (Admin)',
+          'Choose a match to replace its published scores (logged to Audit Log).',
+          0xf23f43
+        )
+      ],
+      components: [
+        row(
+          new StringSelectMenuBuilder()
+            .setCustomId('admin:amend_result_select')
+            .setPlaceholder('Choose a published match to amend')
+            .setMinValues(1)
+            .setMaxValues(1)
+            .addOptions(
+              matches.map(m => ({
+                label: truncate(`M${m.match_number} Lobby ${m.lobby_name}`, 100),
+                value: m.id,
+                description: truncate(formatWhen(m.scheduled_at, settings.timezone), 100)
+              }))
+            )
+        )
+      ]
+    });
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Handle string, channel, and role select menus for Staff/Admin flows.
+ * Returns true if handled.
+ */
+export async function handleStaffAdminSelect(interaction, client) {
+  const id = interaction.customId;
+
+  /* Admin string select opening modal directly (do NOT defer) */
+  if (id === 'admin:amend_result_select') {
+    if (!await requireAdmin(interaction)) return true;
+    const matchId = interaction.values[0];
+    const existing = await q(
+      `SELECT r.rank, r.kills, t.tag
+       FROM results r
+       JOIN teams t ON t.id = r.team_id
+       WHERE r.match_id = $1
+       ORDER BY r.rank`,
+      [matchId]
+    );
+
+    const prefill = existing.map(r => `${r.tag},${r.rank},${r.kills}`).join('\n');
+    const modal = makeModal(`modal:amend_results:${matchId}`, 'Amend Published Results', [
+      row(text('csv', 'Updated TAG,rank,kills rows', TextInputStyle.Paragraph, {
+        value: truncate(prefill, 3900),
+        maxLength: 4000
+      })),
+      row(text('confirm', 'Type AMEND to overwrite published scores', TextInputStyle.Short, { maxLength: 10 }))
+    ]);
+    await interaction.showModal(modal);
+    return true;
+  }
+
+  const handledPrefixes = [
+    'brackets:stage_select:',
+    'settings:channel:',
+    'settings:role:',
+    'admin:team_select',
+    'admin:team_remove_select:',
+    'admin:match_select'
+  ];
+
+  if (!handledPrefixes.some(p => id === p || id.startsWith(p))) {
+    return false;
+  }
+
+  await deferEphemeral(interaction);
+
+  if (id.startsWith('brackets:stage_select:')) {
+    const mode = id.slice('brackets:stage_select:'.length);
+    const staffView = mode === 'staff';
+    if (staffView && !await requireStaff(interaction)) return true;
+    const payload = await buildBracketsOverview(interaction.guildId, interaction.user.id, {
+      stageId: interaction.values[0],
+      staffView
+    });
+    await replyEphemeral(interaction, payload);
+    return true;
+  }
+
+  if (id.startsWith('settings:channel:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const target = id.slice('settings:channel:'.length);
+    const channelId = interaction.values[0];
+    const patch = target === 'staff' ? { staffChannelId: channelId } : { publicChannelId: channelId };
+    await upsertGuildSettings(interaction.guildId, patch, interaction.user.id);
+    await refreshPanels(client, interaction.guildId);
+    await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
+    return true;
+  }
+
+  if (id.startsWith('settings:role:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const target = id.slice('settings:role:'.length);
+    const roleId = interaction.values[0];
+    const keyMap = {
+      staff: 'staffRoleId',
+      verified: 'verifiedRoleId',
+      qualified: 'qualifiedRoleId',
+      eliminated: 'eliminatedRoleId',
+      bracket_viewer: 'bracketViewerRoleId'
+    };
+    const key = keyMap[target];
+    if (!key) throw userError('Unknown role setting.');
+    await upsertGuildSettings(interaction.guildId, { [key]: roleId }, interaction.user.id);
+    await replyEphemeral(interaction, await buildSettingsRolesPayload(interaction.guildId, target === 'bracket_viewer' ? 2 : 1));
+    return true;
+  }
+
+  if (id === 'admin:team_select') {
+    if (!await requireAdmin(interaction)) return true;
+    await replyEphemeral(interaction, await buildAdminTeamPayload(interaction.values[0]));
+    return true;
+  }
+
+  if (id.startsWith('admin:team_remove_select:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const teamId = id.slice('admin:team_remove_select:'.length);
+    const targetUserId = interaction.values[0];
+
+    await tx(async c => {
+      const teamRes = await c.query('SELECT * FROM teams WHERE id = $1 FOR UPDATE', [teamId]);
+      const team = teamRes.rows[0];
+      if (!team) throw userError('Team not found.');
+      if (team.roster_locked) throw userError('Unlock the roster first.');
+      if (team.captain_discord_id === targetUserId) throw userError('Cannot remove captain; disband the team instead.');
+
+      await c.query(
+        'DELETE FROM team_members WHERE team_id = $1 AND discord_user_id = $2',
+        [teamId, targetUserId]
+      );
+      await audit(
+        {
+          guildId: interaction.guildId,
+          actorId: interaction.user.id,
+          action: 'ADMIN_TEAM_MEMBER_REMOVED',
+          entityType: 'team',
+          entityId: teamId,
+          after: { removedUserId: targetUserId }
+        },
+        c
+      );
+    });
+
+    await replyEphemeral(interaction, await buildAdminTeamPayload(teamId));
+    return true;
+  }
+
+  if (id === 'admin:match_select') {
+    if (!await requireAdmin(interaction)) return true;
+    const settings = await getGuildSettings(interaction.guildId);
+    await replyEphemeral(interaction, await buildAdminMatchPayload(interaction.values[0], settings.timezone));
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Handle modal submissions belonging to Staff/Admin management flows.
+ * Returns true if handled.
+ */
+export async function handleStaffAdminModal(interaction, client) {
+  const id = interaction.customId;
+  const handled = [
+    'modal:settings_rules',
+    'modal:settings_scoring',
+    'modal:admin_team_search',
+    'modal:admin_verify_override'
+  ];
+  const handledPrefixes = [
+    'modal:match_reschedule:',
+    'modal:amend_results:'
+  ];
+
+  if (!handled.includes(id) && !handledPrefixes.some(p => id.startsWith(p))) {
+    return false;
+  }
+
+  await deferEphemeral(interaction);
+
+  if (id === 'modal:settings_rules') {
+    if (!await requireAdmin(interaction)) return true;
+    const timezone = interaction.fields.getTextInputValue('timezone').trim();
+    if (!DateTime.now().setZone(timezone).isValid) {
+      throw userError('Invalid IANA timezone, e.g. Asia/Kolkata or UTC.');
+    }
+    const teamSize = intField(interaction.fields.getTextInputValue('team_size'), 'Players per team', 1, 8);
+    const maxSubs = intField(interaction.fields.getTextInputValue('max_subs'), 'Max substitutes', 0, 4);
+    const [tpmRaw, mpdRaw] = interaction.fields.getTextInputValue('lobby_defaults').split(',').map(x => x?.trim());
+    const teamsPerMatch = intField(tpmRaw, 'Teams per match', 1, 25);
+    const matchesPerDay = intField(mpdRaw, 'Matches per day', 1, 10);
+    const nicknamePolicy = interaction.fields.getTextInputValue('nickname_policy').trim().toUpperCase();
+    if (!['TAG_IGN', 'IGN'].includes(nicknamePolicy)) {
+      throw userError('Nickname policy must be TAG_IGN or IGN.');
+    }
+
+    await upsertGuildSettings(
+      interaction.guildId,
+      { timezone, teamSize, maxSubs, teamsPerMatch, matchesPerDay, nicknamePolicy },
+      interaction.user.id
+    );
+    await refreshPanels(client, interaction.guildId);
+    await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
+    return true;
+  }
+
+  if (id === 'modal:settings_scoring') {
+    if (!await requireAdmin(interaction)) return true;
+    const killPointsPerKill = intField(interaction.fields.getTextInputValue('kill_points'), 'Kill points', 0, 20);
+    const rawPts = interaction.fields.getTextInputValue('placement_points').split(',').map(x => Number.parseInt(x.trim(), 10));
+    if (!rawPts.length || rawPts.length > 25 || rawPts.some(n => !Number.isFinite(n) || n < 0)) {
+      throw userError('Placement points must be a comma-separated list of non-negative integers (up to 25 ranks).');
+    }
+
+    await upsertGuildSettings(
+      interaction.guildId,
+      { killPointsPerKill, placementPoints: rawPts },
+      interaction.user.id
+    );
+    await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
+    return true;
+  }
+
+  if (id === 'modal:admin_team_search') {
+    if (!await requireAdmin(interaction)) return true;
+    const tournament = await requireTournament(interaction.guildId);
+    const tag = interaction.fields.getTextInputValue('tag').trim().toUpperCase();
+    const team = await one(
+      'SELECT * FROM teams WHERE tournament_id = $1 AND UPPER(tag) = $2',
+      [tournament.id, tag]
+    );
+    if (!team) throw userError(`No team found with tag "${tag}" in the active tournament.`);
+    await replyEphemeral(interaction, await buildAdminTeamPayload(team.id));
+    return true;
+  }
+
+  if (id === 'modal:admin_verify_override') {
+    if (!await requireAdmin(interaction)) return true;
+    const targetUserId = interaction.fields.getTextInputValue('user_id').replace(/\D/g, '');
+    const status = interaction.fields.getTextInputValue('status').trim().toUpperCase();
+    if (!targetUserId) throw userError('Provide a valid Discord User ID.');
+    if (!['VERIFIED', 'REJECTED', 'PENDING'].includes(status)) {
+      throw userError('Status must be VERIFIED, REJECTED, or PENDING.');
+    }
+
+    const updated = await tx(async c => {
+      const existing = await c.query(
+        'SELECT * FROM players WHERE guild_id = $1 AND discord_user_id = $2 FOR UPDATE',
+        [interaction.guildId, targetUserId]
+      );
+      if (!existing.rows.length) {
+        throw userError('That user has not submitted Verify BGMI ID yet.');
+      }
+
+      const res = await c.query(
+        `UPDATE players
+         SET verification_status = $3, verified_at = now(), verified_by = $4, updated_at = now()
+         WHERE guild_id = $1 AND discord_user_id = $2
+         RETURNING *`,
+        [interaction.guildId, targetUserId, status, interaction.user.id]
+      );
+      await audit(
+        {
+          guildId: interaction.guildId,
+          actorId: interaction.user.id,
+          action: 'ADMIN_VERIFICATION_OVERRIDE',
+          entityType: 'player',
+          entityId: targetUserId,
+          before: { status: existing.rows[0].verification_status },
+          after: { status }
+        },
+        c
+      );
+      if (status === 'VERIFIED' || status === 'REJECTED') {
+        await enqueue(
+          'ASSIGN_VERIFIED_ROLE',
+          { guildId: interaction.guildId, discordUserId: targetUserId, verified: status === 'VERIFIED' },
+          c
+        );
+      }
+      return res.rows[0];
+    });
+
+    await refreshPanels(client, interaction.guildId);
+    await replyEphemeral(interaction, {
+      content: `✅ Updated <@${targetUserId}> (\`${updated.bgmi_uid}\` / \`${updated.ign}\`) to **${status}**.`
+    });
+    return true;
+  }
+
+  if (id.startsWith('modal:match_reschedule:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const matchId = id.slice('modal:match_reschedule:'.length);
+    const settings = await getGuildSettings(interaction.guildId);
+    const dt = parseDateTime(
+      interaction.fields.getTextInputValue('day_date'),
+      interaction.fields.getTextInputValue('start_time'),
+      settings.timezone
+    );
+    const newDate = dt.toISODate();
+    const newTime = dt.toUTC().toJSDate();
+
+    try {
+      await tx(async c => {
+        const matchRes = await c.query('SELECT * FROM matches WHERE id = $1 FOR UPDATE', [matchId]);
+        const match = matchRes.rows[0];
+        if (!match) throw userError('Match not found.');
+
+        await c.query(
+          'UPDATE matches SET day_date = $2, scheduled_at = $3 WHERE id = $1',
+          [matchId, newDate, newTime]
+        );
+        await audit(
+          {
+            guildId: interaction.guildId,
+            actorId: interaction.user.id,
+            action: 'MATCH_RESCHEDULED',
+            entityType: 'match',
+            entityId: matchId,
+            before: { scheduledAt: match.scheduled_at },
+            after: { dayDate: newDate, scheduledAt: newTime }
+          },
+          c
+        );
+      });
+    } catch (error) {
+      if (error.code === '23505') {
+        throw userError(`A match with the same match number and lobby already exists on ${newDate}.`);
+      }
+      throw error;
+    }
+
+    await replyEphemeral(interaction, await buildAdminMatchPayload(matchId, settings.timezone));
+    return true;
+  }
+
+  if (id.startsWith('modal:amend_results:')) {
+    if (!await requireAdmin(interaction)) return true;
+    const matchId = id.slice('modal:amend_results:'.length);
+    const confirm = interaction.fields.getTextInputValue('confirm').trim().toUpperCase();
+    if (confirm !== 'AMEND') {
+      throw userError('Type AMEND in the confirmation box to update published scores.');
+    }
+
+    const csv = interaction.fields.getTextInputValue('csv');
+    const settings = await getGuildSettings(interaction.guildId);
+
+    const amended = await tx(async c => {
+      const matchRes = await c.query('SELECT * FROM matches WHERE id = $1 FOR UPDATE', [matchId]);
+      const match = matchRes.rows[0];
+      if (!match) throw userError('Match not found.');
+
+      const beforeRes = await c.query(
+        `SELECT r.rank, r.kills, r.total_points, t.tag
+         FROM results r JOIN teams t ON t.id = r.team_id
+         WHERE r.match_id = $1 ORDER BY r.rank`,
+        [matchId]
+      );
+
+      const assignedRes = await c.query(
+        `SELECT t.id, t.tag
+         FROM match_teams mt
+         JOIN teams t ON t.id = mt.team_id
+         WHERE mt.match_id = $1`,
+        [matchId]
+      );
+      const teamByTag = new Map(assignedRes.rows.map(t => [t.tag.toUpperCase(), t.id]));
+      const parsedRows = parseResultCsv(csv, teamByTag, settings);
+
+      await c.query('DELETE FROM results WHERE match_id = $1', [matchId]);
+      for (const r of parsedRows) {
+        await c.query(
+          `INSERT INTO results (
+             match_id, team_id, rank, kills, placement_points,
+             kill_points, total_points, status, submitted_by, published_by, published_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,'PUBLISHED',$8,$8,now())`,
+          [matchId, r.teamId, r.rank, r.kills, r.placementPoints, r.killPoints, r.totalPoints, interaction.user.id]
+        );
+      }
+
+      await audit(
+        {
+          guildId: interaction.guildId,
+          actorId: interaction.user.id,
+          action: 'MATCH_RESULTS_AMENDED',
+          entityType: 'match',
+          entityId: matchId,
+          before: beforeRes.rows,
+          after: parsedRows.map(r => ({ tag: r.tag, rank: r.rank, kills: r.kills, totalPoints: r.totalPoints }))
+        },
+        c
+      );
+
+      return { match, rows: parsedRows.sort((a, b) => a.rank - b.rank) };
+    });
+
+    if (settings.autoAnnounce && settings.publicChannelId) {
+      await postPublicBoard(client, interaction.guildId, 'standings', amended.match.stage_id).catch(() => {});
+    }
+    await refreshPanels(client, interaction.guildId);
+
+    const lines = amended.rows.map(r =>
+      `#${r.rank} [${r.tag}] — ${r.kills} kills (${r.placementPoints} + ${r.killPoints} = **${r.totalPoints} pts**)`
+    );
+    await replyEphemeral(interaction, {
+      embeds: [
+        embed(
+          `Amended Results Published — M${amended.match.match_number} Lobby ${amended.match.lobby_name}`,
+          lines.join('\n'),
+          0x23a55a
+        )
+      ]
+    });
+    return true;
+  }
+
+  return false;
+}

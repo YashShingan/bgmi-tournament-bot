@@ -224,4 +224,21 @@ erDiagram
     int total_points
     text status
   }
+  guild_settings {
+    text guild_id PK
+    text staff_role_id
+    text staff_channel_id
+    text public_channel_id
+    bool auto_announce
+    text timezone
+    int kill_points_per_kill
+  }
 ```
+
+---
+
+## 7. Two-Tier Mod vs Admin Controls & In-Discord Settings
+
+- **Live Guild Settings (`guild_settings`):** Admins (`Manage Server`) update channels, roles, timezone, roster limits, scoring, and `auto_announce` inside Discord (`s:settings`). Every worker, permission check, and UI builder reads `getGuildSettings(guildId)` live without container restarts.
+- **Full Stage & Lobby Brackets (`s:brackets`, `m:brackets`):** Displays stage history, lobby-by-lobby team assignments, live standings/qualifications, and supports one-click or automatic public board posting (`Schedule`, `Standings`, `Brackets`).
+- **Admin Overrides (`s:manage_teams`, `s:edit_matches`, `s:amend_results`):** Admins can unlock rosters, remove members, disband teams, override player verification, reschedule/delete matches, and amend published results—all guarded by confirmation steps and logged to `audit_log`.

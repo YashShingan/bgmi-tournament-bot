@@ -210,3 +210,29 @@ CREATE TABLE IF NOT EXISTS match_reminders (
   sent_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (match_id, kind)
 );
+
+CREATE TABLE IF NOT EXISTS guild_settings (
+  guild_id TEXT PRIMARY KEY,
+  staff_role_id TEXT,
+  verified_role_id TEXT,
+  qualified_role_id TEXT,
+  eliminated_role_id TEXT,
+  bracket_viewer_role_id TEXT,
+  staff_channel_id TEXT,
+  public_channel_id TEXT,
+  auto_announce BOOLEAN NOT NULL DEFAULT TRUE,
+  timezone TEXT,
+  team_size INTEGER,
+  max_subs INTEGER,
+  teams_per_match INTEGER,
+  matches_per_day INTEGER,
+  nickname_policy TEXT,
+  placement_points JSONB,
+  kill_points_per_kill INTEGER,
+  panel_member_channel_id TEXT,
+  panel_member_message_id TEXT,
+  panel_staff_channel_id TEXT,
+  panel_staff_message_id TEXT,
+  updated_by TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

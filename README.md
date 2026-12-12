@@ -8,6 +8,10 @@ Players verify their BGMI UID/IGN, form and lock rosters, view schedules and pri
 
 ## Key Features
 
+- **Guided Components v2 UI & Staff Guide:** Clean section-grouped Member & Staff panels (`/panel`) with live status counts, next-step hints, and interactive player/staff guides.
+- **In-Discord Bot Settings (`guild_settings`):** Admins (`Manage Server`) configure Staff/Public channels, Discord roles, scoring points, timezone, and roster defaults directly inside Discord without touching `.env`.
+- **Two-Tier Mod vs Admin Controls:** Mods (`STAFF_ROLE_ID`) handle queues, schedules, credentials, draft/publish results, and public boards; Admins (`Manage Server`) also manage Settings, Team/Roster overrides (Unlock/Remove/Disband/Verify Override), Schedule/Result amendments, and Bracket Advancement.
+- **Full Stage & Lobby Brackets + Auto-Broadcasts:** Both players and staff can inspect stages, lobbies, slotted teams, and qualification outcomes; staff can post or auto-publish Schedule, Standings, and Brackets boards to a public channel.
 - **In-Discord Registration & Verification:** Players submit BGMI UID + exact IGN via modal (`Verify BGMI ID`); staff approve or reject in `Verification Queue`, triggering automatic `Verified` role sync.
 - **Team & Roster Locking:** Verified captains create teams, invite verified teammates, and lock rosters (`roster_snapshots`) with deterministic nickname formatting (`[TAG] IGN` or `IGN`) and automatic `TEAM | <TAG>` role creation.
 - **Automated Lobby Generation (`FIXED` & `SPLIT`):** Generates match days for eligible locked teams (chunked by `TEAMS_PER_MATCH`, default 20) as `DRAFT` matches until published.
@@ -145,23 +149,29 @@ Because `src/index.js` maintains a persistent **Discord Gateway WebSocket** conn
 ```text
 .
 ├── src/
-│   ├── index.js            # Discord interactions, Express server, outbox & reminder workers
-│   ├── config.js           # Environment parsing & startup validation
-│   ├── db.js               # pg pool, transactions, audit & outbox helpers
-│   ├── migrate.js          # Executes schema.sql against PostgreSQL
-│   └── deploy-commands.js  # Registers /panel guild slash command
+│   ├── index.js               # Discord interactions, Express server, outbox & reminder workers
+│   ├── config.js              # Environment parsing & startup validation
+│   ├── settings.js            # Per-guild live settings merged over .env defaults
+│   ├── shared.js              # Shared helpers, DB lookups, permissions & CSV scoring
+│   ├── migrate.js             # Executes schema.sql against PostgreSQL
+│   ├── deploy-commands.js     # Registers /panel guild slash command
+│   ├── ui/
+│   │   ├── panels.js          # Components v2 Member/Staff panels, live refresh & guides
+│   │   └── brackets.js        # Stage/lobby brackets viewer & public channel boards
+│   └── handlers/
+│       └── staff-admin.js     # Bot Settings, Team Manager, Match/Result Overrides & Public Post
 ├── docs/
-│   ├── WORKFLOW.md         # Detailed Mermaid workflow & ER diagrams
+│   ├── WORKFLOW.md            # Detailed Mermaid workflow & ER diagrams
 │   └── workflow-visualizer.html  # Offline interactive HTML workflow explorer
-├── schema.sql              # PostgreSQL 16 schema (12 tables)
-├── apps-script.gs          # Optional Google Forms HMAC-SHA256 webhook script
-├── Dockerfile              # Node 20 Alpine production image
-├── docker-compose.yml      # Postgres 16 + Bot services
-├── DISCORD_SETUP.md        # Discord Developer Portal & server role setup
-├── FORMS_SETUP.md          # Optional Google Forms webhook setup
-├── TEST_CHECKLIST.md       # 21-point end-to-end verification checklist
-├── .env.example            # Safe environment template
-└── LICENSE                 # MIT License
+├── schema.sql                 # PostgreSQL 16 schema (13 tables)
+├── apps-script.gs             # Optional Google Forms HMAC-SHA256 webhook script
+├── Dockerfile                 # Node 20 Alpine production image
+├── docker-compose.yml         # Postgres 16 + Bot services
+├── DISCORD_SETUP.md           # Discord Developer Portal & server role setup
+├── FORMS_SETUP.md             # Optional Google Forms webhook setup
+├── TEST_CHECKLIST.md          # End-to-end verification checklist
+├── .env.example               # Safe environment template
+└── LICENSE                    # MIT License
 ```
 
 ## License
