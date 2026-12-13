@@ -33,6 +33,7 @@ import {
   isStaff,
   requireStaff,
   requireAdmin,
+  requireStaffPanelOwner,
   replyEphemeral,
   deferEphemeral,
   deferInPlace,
@@ -245,7 +246,7 @@ async function buildVerificationQueuePayload(guildId, page = 0) {
   const total = countRow?.cnt || 0;
 
   if (!total) {
-    return { content: 'Verification queue is empty.', embeds: [], components: [] };
+    return { content: 'Verification queue is empty.', embeds: [], components: [row(btn('s:home', '← Hub'))] };
   }
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
@@ -285,6 +286,7 @@ async function buildVerificationQueuePayload(guildId, page = 0) {
       btn(`s:verify_page:${safePage + 1}`, 'Next →', ButtonStyle.Secondary, safePage >= totalPages - 1)
     );
   }
+  actionRow.push(btn('s:home', '← Hub'));
 
   return {
     embeds: [
@@ -372,7 +374,7 @@ async function applyBulkVerification(interaction, userIds, approved) {
   });
 
   scheduleOutboxKick();
-  await refreshPanels(client, interaction.guildId);
+  await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
   return processed;
 }
 
@@ -395,7 +397,7 @@ async function buildStaffMatchPickerPayload(guildId, mode, page = 0) {
   if (!total) {
     return {
       content: isDraftResults ? 'No draft result sets to publish.' : 'No published matches yet.',
-      components: []
+      components: [row(btn('s:home', '← Hub'))]
     };
   }
 
@@ -456,9 +458,12 @@ async function buildStaffMatchPickerPayload(guildId, mode, page = 0) {
     components.push(
       row(
         btn(`${pageIdMap[mode]}:${safePage - 1}`, '← Prev', ButtonStyle.Secondary, safePage <= 0),
-        btn(`${pageIdMap[mode]}:${safePage + 1}`, 'Next →', ButtonStyle.Secondary, safePage >= totalPages - 1)
+        btn(`${pageIdMap[mode]}:${safePage + 1}`, 'Next →', ButtonStyle.Secondary, safePage >= totalPages - 1),
+        btn('s:home', '← Hub')
       )
     );
+  } else {
+    components.push(row(btn('s:home', '← Hub')));
   }
 
   return { content: titleMap[mode], components };
@@ -968,9 +973,10 @@ async function handleCommand(interaction) {
         ? await client.channels.fetch(settings.staffChannelId).catch(() => targetChannel)
         : targetChannel;
       const safeStaffChannel = staffTarget?.isTextBased() ? staffTarget : targetChannel;
-      const staffMsg = await safeStaffChannel.send(await buildStaffPanelPayload(interaction.guildId));
+      const staffMsg = await safeStaffChannel.send(await buildStaffPanelPayload(interaction.guildId, interaction.user.id));
       patch.panelStaffChannelId = staffMsg.channelId;
       patch.panelStaffMessageId = staffMsg.id;
+      patch.panelStaffOwnerId = interaction.user.id;
     }
 
     await upsertGuildSettings(interaction.guildId, patch, interaction.user.id, false);
@@ -987,6 +993,10 @@ async function handleCommand(interaction) {
 
 async function handleButton(interaction) {
   let id = interaction.customId;
+  if (id.startsWith('s:') || id.startsWith('staff:')) {
+    if (!await requireStaffPanelOwner(interaction)) return;
+  }
+
   if (id === 's:next_step') {
     if (!await requireStaff(interaction)) return;
     const [stats, settings] = await Promise.all([
@@ -1171,8 +1181,8 @@ async function handleButton(interaction) {
     'team:disband:',
     'team:disband_confirm:'
   ];
-  const isEphemeralSource = Boolean(interaction.message?.flags?.has?.(1 << 6));
-  if (inPlacePlayerStaffButtons.some(p => id.startsWith(p)) || (id.startsWith('s:phase:') && isEphemeralSource)) {
+  const isStaffInPlace = id.startsWith('s:') || id.startsWith('staff:');
+  if (isStaffInPlace || inPlacePlayerStaffButtons.some(p => id.startsWith(p))) {
     await deferInPlace(interaction);
   } else {
     await deferEphemeral(interaction);
@@ -1353,6 +1363,11 @@ async function handleButton(interaction) {
     return replyEphemeral(interaction, payload);
   }
 
+  if (id === 's:home') {
+    if (!await requireStaff(interaction)) return;
+    return replyEphemeral(interaction, await buildStaffPanelPayload(interaction.guildId));
+  }
+
   if (id.startsWith('s:phase:')) {
     if (!await requireStaff(interaction)) return;
     const phase = id.slice('s:phase:'.length);
@@ -1378,7 +1393,7 @@ async function handleButton(interaction) {
     );
     const ids = pending.map(p => p.discord_user_id);
     if (!ids.length) {
-      return replyEphemeral(interaction, { content: 'Verification queue is empty.', embeds: [], components: [] });
+      return replyEphemeral(interaction, { content: 'Verification queue is empty.', embeds: [], components: [row(btn('s:home', '← Hub'))] });
     }
     await applyBulkVerification(interaction, ids, approved);
     return replyEphemeral(interaction, await buildVerificationQueuePayload(interaction.guildId, 0));
@@ -1396,7 +1411,10 @@ async function handleButton(interaction) {
     );
 
     if (!pending.length) {
-      return replyEphemeral(interaction, { content: 'Google Forms import queue is empty.' });
+      return replyEphemeral(interaction, {
+        content: 'Google Forms import queue is empty.',
+        components: [row(btn('s:home', '← Hub'))]
+      });
     }
 
     const options = [];
@@ -1437,7 +1455,7 @@ async function handleButton(interaction) {
 
     return replyEphemeral(interaction, {
       embeds: [embed('Pending Form Registrations', lines.join('\n'))],
-      components: [row(select)]
+      components: [row(select), row(btn('s:home', '← Hub'))]
     });
   }
 
@@ -1471,7 +1489,10 @@ async function handleButton(interaction) {
     );
 
     if (!entries.length) {
-      return replyEphemeral(interaction, { content: 'Audit log is empty.' });
+      return replyEphemeral(interaction, {
+        content: 'Audit log is empty.',
+        components: [row(btn('s:home', '← Hub'))]
+      });
     }
 
     const lines = entries.map(e =>
@@ -1480,7 +1501,7 @@ async function handleButton(interaction) {
 
     return replyEphemeral(interaction, {
       embeds: [embed('Recent Audit Log', lines.join('\n'))],
-      components: [row(btn('s:audit_export', 'Export Full Audit CSV', ButtonStyle.Primary))]
+      components: [row(btn('s:audit_export', 'Export Full Audit CSV', ButtonStyle.Primary), btn('s:home', '← Hub'))]
     });
   }
 
@@ -1495,7 +1516,10 @@ async function handleButton(interaction) {
       [interaction.guildId]
     );
     if (!entries.length) {
-      return replyEphemeral(interaction, { content: 'Audit log is empty.' });
+      return replyEphemeral(interaction, {
+        content: 'Audit log is empty.',
+        components: [row(btn('s:home', '← Hub'))]
+      });
     }
     const esc = v => {
       const s = String(v ?? '');
@@ -1514,7 +1538,8 @@ async function handleButton(interaction) {
     }
     return replyEphemeral(interaction, {
       content: `📎 Exported **${entries.length}** audit log entries:`,
-      files: [new AttachmentBuilder(Buffer.from(csvLines.join('\n'), 'utf8'), { name: 'audit-log.csv' })]
+      files: [new AttachmentBuilder(Buffer.from(csvLines.join('\n'), 'utf8'), { name: 'audit-log.csv' })],
+      components: [row(btn('s:audit_log', '← Audit Log'), btn('s:home', '← Hub'))]
     });
   }
 
@@ -2079,6 +2104,10 @@ async function handleStringSelect(interaction) {
   const id = interaction.customId;
   const value = interaction.values[0];
 
+  if (id.startsWith('staff:')) {
+    if (!await requireStaffPanelOwner(interaction)) return;
+  }
+
   if (await handleStaffAdminSelect(interaction, client)) return;
 
   /* Select menus that open modals MUST NOT defer first. */
@@ -2183,7 +2212,11 @@ async function handleStringSelect(interaction) {
     return replyEphemeral(interaction, await buildVerificationQueuePayload(interaction.guildId, 0));
   }
 
-  await deferEphemeral(interaction);
+  if (id.startsWith('staff:')) {
+    await deferInPlace(interaction);
+  } else {
+    await deferEphemeral(interaction);
+  }
 
   if (id === 'staff:verify_action') {
     if (!await requireStaff(interaction)) return;
@@ -2426,10 +2459,11 @@ async function handleStringSelect(interaction) {
       );
     });
 
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
 
     return replyEphemeral(interaction, {
-      content: `Marked form submission \`${regId}\` as **${nextStatus}**. Players must still verify and finalize their roster in Discord.`
+      content: `Marked form submission \`${regId}\` as **${nextStatus}**. Players must still verify and finalize their roster in Discord.`,
+      components: [row(btn('s:import_queue', '← Form Queue'), btn('s:home', '← Hub'))]
     });
   }
 
@@ -2517,7 +2551,7 @@ async function handleStringSelect(interaction) {
     if (settings.autoAnnounce && settings.publicChannelId) {
       await postPublicBoard(client, interaction.guildId, 'standings', published.match.stage_id).catch(() => {});
     }
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
     notifyBroadcastUpdate(interaction.guildId);
 
     const lines = published.rows.map(r =>
@@ -2533,7 +2567,8 @@ async function handleStringSelect(interaction) {
           `Published Results — M${published.match.match_number} Lobby ${published.match.lobby_name}`,
           lines.join('\n')
         )
-      ]
+      ],
+      components: [row(btn('s:phase:scores', '← Scores Drawer'), btn('s:home', '← Hub'))]
     });
   }
 
@@ -2738,7 +2773,19 @@ async function handleModal(interaction) {
 
   if (await handleStaffAdminModal(interaction, client)) return;
 
-  await deferEphemeral(interaction);
+  const isStaffModal = id.startsWith('modal:lobby_')
+    || id.startsWith('modal:upload_results:')
+    || ['modal:create_tournament', 'modal:generate_plan', 'modal:publish_schedule', 'modal:advance_bracket'].includes(id);
+
+  if (isStaffModal) {
+    if (!await requireStaffPanelOwner(interaction)) return;
+  }
+
+  if (isStaffModal && interaction.isFromMessage?.()) {
+    await deferInPlace(interaction);
+  } else {
+    await deferEphemeral(interaction);
+  }
 
   if (id === 'modal:verify') {
     const bgmiUid = interaction.fields.getTextInputValue('bgmi_uid').trim();
@@ -2965,7 +3012,7 @@ async function handleModal(interaction) {
       return { tournamentId, stageId };
     });
 
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
     notifyBroadcastUpdate(interaction.guildId);
 
     return replyEphemeral(interaction, {
@@ -2974,7 +3021,8 @@ async function handleModal(interaction) {
           'Tournament Created',
           `**${name}** (\`${created.tournamentId}\`) is now ACTIVE.\nStage 1: **${firstStageName}** (\`${created.stageId}\`)\nRoster: ${teamSize} + up to ${maxSubs} sub(s) | Nickname policy: \`${policyRaw}\``
         )
-      ]
+      ],
+      components: [row(btn('s:home', '← Hub'))]
     });
   }
 
@@ -3142,7 +3190,7 @@ async function handleModal(interaction) {
       return { stage, eligibleCount: eligibleTeams.length, createdMatches };
     });
 
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
 
     const lines = plan.createdMatches.slice(0, 15).map(m =>
       `• M${m.matchNumber} Lobby ${m.lobbyName} — ${m.teamCount} teams — ${formatWhen(m.scheduledAt, settings.timezone)}`
@@ -3157,7 +3205,8 @@ async function handleModal(interaction) {
           `Draft Day Plan Generated (${mode})`,
           `Stage: **${plan.stage.name}** | Date: \`${normalizedDayDate}\` | Teams: **${plan.eligibleCount}**\nAll matches are **DRAFT** until you run **Publish Schedule**.\n\n${lines.join('\n')}`
         )
-      ]
+      ],
+      components: [row(btn('s:brackets', 'Inspect Brackets & Diagram', ButtonStyle.Primary), btn('s:home', '← Hub'))]
     });
   }
 
@@ -3261,7 +3310,7 @@ async function handleModal(interaction) {
     if (settings.autoAnnounce && settings.publicChannelId) {
       await postPublicBoard(client, interaction.guildId, 'schedule', normalizedDayDate).catch(() => {});
     }
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
     notifyBroadcastUpdate(interaction.guildId);
 
     const lines = publishedMatches.slice(0, 15).map(m =>
@@ -3275,7 +3324,8 @@ async function handleModal(interaction) {
           `Schedule Published — ${normalizedDayDate}`,
           `Published **${publishedMatches.length}** matches.${threadMsg}\n\n${lines.join('\n')}`
         )
-      ]
+      ],
+      components: [row(btn('s:lobby_credentials', 'Set Room ID/Pass', ButtonStyle.Primary), btn('s:home', '← Hub'))]
     });
   }
 
@@ -3427,7 +3477,7 @@ async function handleModal(interaction) {
     if (settings.autoAnnounce && settings.publicChannelId) {
       await postPublicBoard(client, interaction.guildId, 'brackets', summary.previousStageId).catch(() => {});
     }
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
     notifyBroadcastUpdate(interaction.guildId);
 
     return replyEphemeral(interaction, {
@@ -3436,7 +3486,8 @@ async function handleModal(interaction) {
           'Bracket Advanced',
           `Closed **${summary.previousStageName}**.\nQualified: **${summary.qualifiedCount}** | Eliminated: **${summary.eliminatedCount}**\nNew active stage (Round ${summary.nextRound}): **${summary.nextStageName}**\nRole sync queued.`
         )
-      ]
+      ],
+      components: [row(btn('s:brackets', 'View New Stage Bracket', ButtonStyle.Primary), btn('s:home', '← Hub'))]
     });
   }
 
@@ -3493,10 +3544,11 @@ async function handleModal(interaction) {
       return match;
     });
 
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
 
     return replyEphemeral(interaction, {
-      content: `✅ Saved lobby credentials for **M${updatedMatch.match_number} • Lobby ${updatedMatch.lobby_name}** (Room ID \`${roomId}\`; password redacted from audit logs).`
+      content: `✅ Saved lobby credentials for **M${updatedMatch.match_number} • Lobby ${updatedMatch.lobby_name}** (Room ID \`${roomId}\`; password redacted from audit logs).`,
+      components: [row(btn('s:lobby_credentials', 'Next Match Credentials', ButtonStyle.Primary), btn('s:home', '← Hub'))]
     });
   }
 
@@ -3587,7 +3639,7 @@ async function handleModal(interaction) {
       return { match, rows: parsedRows.sort((a, b) => a.rank - b.rank), proofUrl };
     });
 
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
 
     const lines = preview.rows.map(r =>
       `#${r.rank} [${r.tag}] — ${r.kills} kills (${r.placementPoints} + ${r.killPoints} = **${r.totalPoints} pts**)`
@@ -3602,7 +3654,8 @@ async function handleModal(interaction) {
           `Draft Results Preview — M${preview.match.match_number} Lobby ${preview.match.lobby_name}`,
           `Saved as **DRAFT**. Click **Publish Results** to make them visible.\n\n${lines.join('\n')}`
         )
-      ]
+      ],
+      components: [row(btn('s:publish_results', 'Publish Scores Now', ButtonStyle.Success), btn('s:home', '← Hub'))]
     });
   }
 

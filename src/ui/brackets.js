@@ -261,7 +261,8 @@ export async function buildBracketsOverview(guildId, viewerDiscordId, options = 
         btn(`brackets:post_public:${selectedStage.id}`, 'Post Public', ButtonStyle.Success),
         btn(`brackets:export_csv:${selectedStage.id}`, 'Export CSV', ButtonStyle.Primary),
         btn(`brackets:refresh_staff:${selectedStage.id}`, 'Refresh'),
-        btn('s:finish_tournament', 'Finish Event (Admin)', ButtonStyle.Danger)
+        btn('s:finish_tournament', 'Finish Event (Admin)', ButtonStyle.Danger),
+        btn('s:home', '← Hub', ButtonStyle.Secondary)
       )
     );
   }

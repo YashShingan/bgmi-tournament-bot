@@ -25,7 +25,8 @@ const SETTING_COLUMNS = new Map([
   ['panelMemberChannelId', 'panel_member_channel_id'],
   ['panelMemberMessageId', 'panel_member_message_id'],
   ['panelStaffChannelId', 'panel_staff_channel_id'],
-  ['panelStaffMessageId', 'panel_staff_message_id']
+  ['panelStaffMessageId', 'panel_staff_message_id'],
+  ['panelStaffOwnerId', 'panel_staff_owner_id']
 ]);
 
 function rowToSettings(row) {
@@ -59,7 +60,8 @@ function rowToSettings(row) {
     panelMemberChannelId: s.panel_member_channel_id || '',
     panelMemberMessageId: s.panel_member_message_id || '',
     panelStaffChannelId: s.panel_staff_channel_id || '',
-    panelStaffMessageId: s.panel_staff_message_id || ''
+    panelStaffMessageId: s.panel_staff_message_id || '',
+    panelStaffOwnerId: s.panel_staff_owner_id || ''
   };
 }
 

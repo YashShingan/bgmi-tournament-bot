@@ -25,6 +25,7 @@ import {
   replyEphemeral,
   requireAdmin,
   requireStaff,
+  requireStaffPanelOwner,
   requireStage,
   requireTournament,
   row,
@@ -136,7 +137,8 @@ async function buildSettingsPayload(guildId) {
         btn('settings:toggle_auto', s.autoAnnounce ? 'Auto-Post: ON' : 'Auto-Post: OFF', s.autoAnnounce ? ButtonStyle.Success : ButtonStyle.Secondary),
         btn('settings:toggle_threads', s.autoThreads ? 'Auto-Threads: ON' : 'Auto-Threads: OFF', s.autoThreads ? ButtonStyle.Success : ButtonStyle.Secondary),
         btn('settings:toggle_two_person', s.requireTwoPersonApproval ? '2-Person Review: ON' : '2-Person Review: OFF', s.requireTwoPersonApproval ? ButtonStyle.Success : ButtonStyle.Secondary),
-        btn('settings:obs_info', 'OBS / Stream Links')
+        btn('settings:obs_info', 'OBS / Stream Links'),
+        btn('s:home', '← Hub')
       )
     ]
   };
@@ -178,7 +180,8 @@ async function buildSettingsRolesPayload(guildId, page = 1) {
         row(makeRoleSelect('settings:role:eliminated', 'Select Eliminated Role', s.eliminatedRoleId)),
         row(
           btn('settings:roles_page:2', 'Bracket Viewer Role →', ButtonStyle.Primary),
-          btn('settings:back', '← Back to Settings')
+          btn('settings:back', '← Back to Settings'),
+          btn('s:home', '← Hub')
         )
       ]
     };
@@ -190,7 +193,8 @@ async function buildSettingsRolesPayload(guildId, page = 1) {
       row(makeRoleSelect('settings:role:bracket_viewer', 'Select Bracket Viewer Role', s.bracketViewerRoleId)),
       row(
         btn('settings:roles_page:1', '← Roles Page 1'),
-        btn('settings:back', '← Back to Settings', ButtonStyle.Primary)
+        btn('settings:back', '← Back to Settings', ButtonStyle.Primary),
+        btn('s:home', '← Hub')
       )
     ]
   };
@@ -240,6 +244,7 @@ async function buildAdminTeamPayload(teamId) {
   }
   actionButtons.push(btn(`admin:team_disband_prompt:${team.id}`, 'Disband Team', ButtonStyle.Danger));
   actionButtons.push(btn('s:manage_teams', '← All Teams'));
+  actionButtons.push(btn('s:home', '← Hub'));
 
   return { embeds: [info], components: [row(...actionButtons)] };
 }
@@ -293,7 +298,8 @@ async function buildAdminMatchPayload(matchId, timezone) {
         btn(`admin:match_swap:${match.id}`, 'Swap Team', ButtonStyle.Secondary, match.pub_results > 0),
         btn(`admin:match_delete_prompt:${match.id}`, 'Delete', ButtonStyle.Danger, match.pub_results > 0),
         btn('s:edit_matches', '← Matches')
-      )
+      ),
+      row(btn('s:home', '← Hub'))
     ]
   };
 }
@@ -347,6 +353,7 @@ async function buildAdminTeamsPagePayload(guildId, page = 0) {
       btn(`admin:teams_page:${safePage + 1}`, 'Next →', ButtonStyle.Secondary, safePage >= totalPages - 1)
     );
   }
+  navBtns.push(btn('s:home', '← Hub'));
   components.push(row(...navBtns));
 
   return {
@@ -372,7 +379,7 @@ async function buildAdminMatchesPagePayload(guildId, page = 0) {
   const countRow = await one('SELECT COUNT(*)::int AS cnt FROM matches WHERE stage_id = $1', [stage.id]);
   const total = countRow?.cnt || 0;
   if (!total) {
-    return { content: 'No matches created in the active stage yet.', embeds: [], components: [] };
+    return { content: 'No matches created in the active stage yet.', embeds: [], components: [row(btn('s:home', '← Hub'))] };
   }
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
@@ -406,9 +413,12 @@ async function buildAdminMatchesPagePayload(guildId, page = 0) {
     components.push(
       row(
         btn(`admin:matches_page:${safePage - 1}`, '← Prev', ButtonStyle.Secondary, safePage <= 0),
-        btn(`admin:matches_page:${safePage + 1}`, 'Next →', ButtonStyle.Secondary, safePage >= totalPages - 1)
+        btn(`admin:matches_page:${safePage + 1}`, 'Next →', ButtonStyle.Secondary, safePage >= totalPages - 1),
+        btn('s:home', '← Hub')
       )
     );
+  } else {
+    components.push(row(btn('s:home', '← Hub')));
   }
 
   return {
@@ -429,6 +439,21 @@ async function buildAdminMatchesPagePayload(guildId, page = 0) {
  */
 export async function handleStaffAdminButton(interaction, client, customIdOverride = null) {
   const id = customIdOverride || interaction.customId;
+
+  const isPublicMemberHelp = id === 'm:guide';
+  if (!isPublicMemberHelp) {
+    const handledOrPrefixed = [
+      'settings:',
+      's:',
+      'panel:post:',
+      'brackets:',
+      'admin:',
+      'public:post:'
+    ];
+    if (handledOrPrefixed.some(p => id === p || id.startsWith(p))) {
+      if (!await requireStaffPanelOwner(interaction)) return true;
+    }
+  }
 
   /* Modals that must NOT defer first */
   if (id === 'settings:rules_modal') {
@@ -603,9 +628,7 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
     'admin:match_delete_prompt:',
     'admin:match_delete_confirm:'
   ];
-  const shouldUpdateInPlace = inPlaceButtons.includes(id)
-    || inPlacePrefixes.some(p => id.startsWith(p))
-    || Boolean(interaction.message?.flags?.has?.(1 << 6));
+  const shouldUpdateInPlace = id !== 'm:guide';
 
   if (shouldUpdateInPlace) {
     await deferInPlace(interaction);
@@ -648,9 +671,10 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
         ? await client.channels.fetch(settings.staffChannelId).catch(() => interaction.channel)
         : interaction.channel;
       const safeChannel = targetChannel?.isTextBased() ? targetChannel : interaction.channel;
-      const sMsg = await safeChannel.send(await buildStaffPanelPayload(interaction.guildId));
+      const sMsg = await safeChannel.send(await buildStaffPanelPayload(interaction.guildId, interaction.user.id));
       patch.panelStaffChannelId = sMsg.channelId;
       patch.panelStaffMessageId = sMsg.id;
+      patch.panelStaffOwnerId = interaction.user.id;
     }
 
     await upsertGuildSettings(interaction.guildId, patch, interaction.user.id, false);
@@ -673,8 +697,8 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
 
   if (id === 's:refresh') {
     if (!await requireStaff(interaction)) return true;
-    await refreshPanels(client, interaction.guildId);
-    await replyEphemeral(interaction, { content: '✅ Panels refreshed with live database counts.' });
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await replyEphemeral(interaction, await buildStaffPanelPayload(interaction.guildId));
     return true;
   }
 
@@ -711,12 +735,16 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
     const stageId = id.slice('brackets:export_csv:'.length);
     const files = await buildStageCsvAttachments(interaction.guildId, stageId);
     if (!files.length) {
-      await replyEphemeral(interaction, { content: 'No stage data available to export.' });
+      await replyEphemeral(interaction, {
+        content: 'No stage data available to export.',
+        components: [row(btn(`brackets:refresh_staff:${stageId}`, '← Brackets'), btn('s:home', '← Hub'))]
+      });
       return true;
     }
     await replyEphemeral(interaction, {
       content: '📎 Exported stage lobbies & standings CSV files:',
-      files
+      files,
+      components: [row(btn(`brackets:refresh_staff:${stageId}`, '← Brackets'), btn('s:home', '← Hub'))]
     });
     return true;
   }
@@ -800,6 +828,12 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
           ].join('\n'),
           0x5865f2
         )
+      ],
+      components: [
+        row(
+          btn('settings:back', '← Back to Settings', ButtonStyle.Primary),
+          btn('s:home', '← Hub')
+        )
       ]
     });
     return true;
@@ -829,7 +863,8 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
       row(
         btn('public:post:schedule:here', 'Post Schedule Here'),
         btn('public:post:standings:here', 'Post Standings Here'),
-        btn('public:post:brackets:here', 'Post Brackets Here')
+        btn('public:post:brackets:here', 'Post Brackets Here'),
+        btn('s:home', '← Hub')
       )
     );
 
@@ -845,7 +880,8 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
     await replyEphemeral(interaction, {
       content: result.sent
         ? `✅ Posted **${kind}** board to <#${result.channelId}>.`
-        : `⚠️ ${result.reason}`
+        : `⚠️ ${result.reason}`,
+      components: [row(btn('s:post_public', '← Post Board'), btn('s:home', '← Hub'))]
     });
     return true;
   }
@@ -886,7 +922,7 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
         c
       );
     });
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
     await replyEphemeral(interaction, await buildAdminTeamPayload(teamId));
     return true;
   }
@@ -1022,9 +1058,10 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
       await interaction.guild.roles.delete(deletedTeam.role_id, 'Team disbanded by admin').catch(() => {});
     }
 
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
     await replyEphemeral(interaction, {
-      content: `✅ Disbanded team **[${deletedTeam.tag}] ${deletedTeam.name}**.`
+      content: `✅ Disbanded team **[${deletedTeam.tag}] ${deletedTeam.name}**.`,
+      components: [row(btn('s:manage_teams', '← All Teams'), btn('s:home', '← Hub'))]
     });
     return true;
   }
@@ -1053,7 +1090,10 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
     );
 
     if (!missing.length) {
-      await replyEphemeral(interaction, { content: '✅ All slotted teams have already checked in!' });
+      await replyEphemeral(interaction, {
+        content: '✅ All slotted teams have already checked in!',
+        components: [row(btn('s:edit_matches', '← Matches'), btn('s:home', '← Hub'))]
+      });
       return true;
     }
 
@@ -1072,7 +1112,8 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
     });
 
     await replyEphemeral(interaction, {
-      content: `📣 Pinged **${missing.length}** unchecked team(s) in <#${targetChannel.id}>.`
+      content: `📣 Pinged **${missing.length}** unchecked team(s) in <#${targetChannel.id}>.`,
+      components: [row(btn('s:edit_matches', '← Matches'), btn('s:home', '← Hub'))]
     });
     return true;
   }
@@ -1168,9 +1209,10 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
       return match;
     });
 
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
     await replyEphemeral(interaction, {
-      content: `✅ Deleted match **M${deleted.match_number} • Lobby ${deleted.lobby_name}**.`
+      content: `✅ Deleted match **M${deleted.match_number} • Lobby ${deleted.lobby_name}**.`,
+      components: [row(btn('s:edit_matches', '← Matches'), btn('s:home', '← Hub'))]
     });
     return true;
   }
@@ -1192,7 +1234,10 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
     );
 
     if (!matches.length) {
-      await replyEphemeral(interaction, { content: 'No published results found in the active stage yet.' });
+      await replyEphemeral(interaction, {
+        content: 'No published results found in the active stage yet.',
+        components: [row(btn('s:phase:scores', '← Scores Drawer'), btn('s:home', '← Hub'))]
+      });
       return true;
     }
 
@@ -1233,6 +1278,13 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
  */
 export async function handleStaffAdminSelect(interaction, client) {
   const id = interaction.customId;
+  if (
+    id.startsWith('settings:')
+    || id.startsWith('admin:')
+    || id === 'brackets:stage_select:staff'
+  ) {
+    if (!await requireStaffPanelOwner(interaction)) return true;
+  }
 
   /* Admin string select opening modal directly (do NOT defer) */
   if (id === 'admin:amend_result_select') {
@@ -1295,7 +1347,7 @@ export async function handleStaffAdminSelect(interaction, client) {
     const channelId = interaction.values[0];
     const patch = target === 'staff' ? { staffChannelId: channelId } : { publicChannelId: channelId };
     await upsertGuildSettings(interaction.guildId, patch, interaction.user.id);
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
     await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
     return true;
   }
@@ -1420,7 +1472,7 @@ export async function handleStaffAdminSelect(interaction, client) {
       );
     });
 
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
     await replyEphemeral(interaction, await buildAdminTeamPayload(teamId));
     return true;
   }
@@ -1567,8 +1619,9 @@ export async function handleStaffAdminModal(interaction, client) {
     return false;
   }
 
-  const inPlaceModals = ['modal:settings_rules', 'modal:settings_scoring', 'modal:settings_stream', 'modal:admin_team_search'];
-  if (inPlaceModals.includes(id) || id.startsWith('modal:match_reschedule:')) {
+  if (!await requireStaffPanelOwner(interaction)) return true;
+
+  if (interaction.isFromMessage?.()) {
     await deferInPlace(interaction);
   } else {
     await deferEphemeral(interaction);
@@ -1595,7 +1648,7 @@ export async function handleStaffAdminModal(interaction, client) {
       { timezone, teamSize, maxSubs, teamsPerMatch, matchesPerDay, nicknamePolicy },
       interaction.user.id
     );
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
     await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
     return true;
   }
@@ -1699,7 +1752,7 @@ export async function handleStaffAdminModal(interaction, client) {
         await channel.send(buildPublicChampionBoard(finished.tournament, finished.finalStage, finished.finalStandings)).catch(() => {});
       }
     }
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
     notifyBroadcastUpdate(interaction.guildId);
 
     const championText = finished.finalStandings[0]
@@ -1712,7 +1765,8 @@ export async function handleStaffAdminModal(interaction, client) {
           `Marked **COMPLETED** and refreshed panels.\n${championText}`,
           0x23a55a
         )
-      ]
+      ],
+      components: [row(btn('s:home', '← Hub'))]
     });
     return true;
   }
@@ -1777,9 +1831,10 @@ export async function handleStaffAdminModal(interaction, client) {
       return res.rows[0];
     });
 
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
     await replyEphemeral(interaction, {
-      content: `✅ Updated <@${targetUserId}> (\`${updated.bgmi_uid}\` / \`${updated.ign}\`) to **${status}**.`
+      content: `✅ Updated <@${targetUserId}> (\`${updated.bgmi_uid}\` / \`${updated.ign}\`) to **${status}**.`,
+      components: [row(btn('s:manage_teams', '← All Teams'), btn('s:home', '← Hub'))]
     });
     return true;
   }
@@ -1893,7 +1948,7 @@ export async function handleStaffAdminModal(interaction, client) {
     if (settings.autoAnnounce && settings.publicChannelId) {
       await postPublicBoard(client, interaction.guildId, 'standings', amended.match.stage_id).catch(() => {});
     }
-    await refreshPanels(client, interaction.guildId);
+    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
     notifyBroadcastUpdate(interaction.guildId);
 
     const lines = amended.rows.map(r =>
@@ -1906,7 +1961,8 @@ export async function handleStaffAdminModal(interaction, client) {
           lines.join('\n'),
           0x23a55a
         )
-      ]
+      ],
+      components: [row(btn('s:phase:scores', '← Scores Drawer'), btn('s:home', '← Hub'))]
     });
     return true;
   }

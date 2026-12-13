@@ -243,6 +243,7 @@ CREATE TABLE IF NOT EXISTS guild_settings (
   panel_member_message_id TEXT,
   panel_staff_channel_id TEXT,
   panel_staff_message_id TEXT,
+  panel_staff_owner_id TEXT,
   updated_by TEXT,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -251,4 +252,5 @@ ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS map_rotation TEXT;
 ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS stream_url TEXT;
 ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS auto_threads BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS require_two_person_approval BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS panel_staff_owner_id TEXT;
 ALTER TABLE pending_registrations ADD COLUMN IF NOT EXISTS guild_id TEXT;

@@ -190,16 +190,17 @@ export function buildBracketSvg(treeData) {
   const colGap = 70;
   const startX = 36;
   const headerH = 92;
+  const colHeaderHeight = 56;
   const totalCols = stages.length + 1; // stages + Champion box
-  const width = Math.max(1180, startX * 2 + totalCols * colWidth + (totalCols - 1) * colGap);
+  const width = Math.max(760, startX * 2 + totalCols * colWidth + (totalCols - 1) * colGap);
 
-  let maxColHeight = 460;
+  let maxColHeight = 364;
   const stageBlocks = [];
 
   for (let i = 0; i < stages.length; i += 1) {
     const s = stages[i];
     const x = startX + i * (colWidth + colGap);
-    let y = headerH + 22;
+    let y = headerH + colHeaderHeight + 14;
 
     const lobbyCards = s.lobbies.slice(0, 5);
     const hiddenLobbies = Math.max(0, s.lobbies.length - lobbyCards.length);
@@ -214,7 +215,10 @@ export function buildBracketSvg(treeData) {
     }
 
     if (!lobbyCards.length) {
-      items.push({ kind: 'empty', y, h: 64, label: 'Lobbies pending generation' });
+      const emptyLabel = s.topStandings.length
+        ? `Lobbies pending (${s.topStandings.length} teams ready)`
+        : 'Lobbies pending generation';
+      items.push({ kind: 'empty', y, h: 64, label: emptyLabel });
       y += 76;
     } else if (hiddenLobbies > 0) {
       items.push({ kind: 'more', y, h: 34, label: `+${hiddenLobbies} more lobbies` });
@@ -297,11 +301,11 @@ export function buildBracketSvg(treeData) {
     const s = col.stage;
     const isActive = s.status === 'ACTIVE';
     const colBorder = isActive ? '#5865f2' : s.status === 'COMPLETED' ? '#22c55e' : '#273047';
-    const cardHeight = Math.max(260, col.bottomY - headerH);
+    const cardHeight = Math.max(240, col.bottomY - headerH);
 
     parts.push(`<rect x="${col.x}" y="${headerH}" width="${colWidth}" height="${cardHeight}" rx="14" fill="#131928" stroke="${colBorder}" stroke-width="2"/>`);
-    parts.push(`<rect x="${col.x}" y="${headerH}" width="${colWidth}" height="54" rx="14" fill="#1a2236"/>`);
-    parts.push(`<rect x="${col.x}" y="${headerH + 40}" width="${colWidth}" height="14" fill="#1a2236"/>`);
+    parts.push(`<rect x="${col.x}" y="${headerH}" width="${colWidth}" height="${colHeaderHeight}" rx="14" fill="#1a2236"/>`);
+    parts.push(`<rect x="${col.x}" y="${headerH + 40}" width="${colWidth}" height="16" fill="#1a2236"/>`);
     parts.push(`<text x="${col.x + 16}" y="${headerH + 24}" fill="#f8fafc" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="700">R${s.roundNumber}: ${escXml(truncate(s.name, 20))}</text>`);
     parts.push(`<text x="${col.x + 16}" y="${headerH + 44}" fill="#94a3b8" font-family="DejaVu Sans, Arial, sans-serif" font-size="11">${s.lobbies.length} lobby group(s) • ${escXml(s.status)}</text>`);
 

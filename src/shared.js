@@ -142,7 +142,15 @@ export async function requireAdmin(interaction) {
 export async function replyEphemeral(interaction, payload) {
   if (interaction.replied || interaction.deferred) {
     const { ephemeral: _e, flags: _f, ...rest } = payload;
-    return interaction.editReply(rest);
+    const normalized = interaction.isChatInputCommand?.()
+      ? rest
+      : {
+          content: rest.content ?? null,
+          embeds: rest.embeds ?? [],
+          components: rest.components ?? [],
+          files: rest.files ?? []
+        };
+    return interaction.editReply(normalized);
   }
   const flags = payload.flags
     ? payload.flags | MessageFlags.Ephemeral
@@ -166,12 +174,45 @@ export async function deferInPlace(interaction) {
   }
 }
 
+/**
+ * Ensure only the user who opened the Staff Control Center (/panel) can interact with it.
+ */
+export async function requireStaffPanelOwner(interaction) {
+  if (!interaction.guildId || !interaction.message) return true;
+  const settings = await getGuildSettings(interaction.guildId);
+  if (interaction.message.id === settings.panelMemberMessageId) return true;
+
+  const msgOwner = interaction.message.interactionMetadata?.user?.id || '';
+  const isStaffPanelMsg = Boolean(
+    (settings.panelStaffMessageId && interaction.message.id === settings.panelStaffMessageId)
+    || msgOwner
+  );
+  if (!isStaffPanelMsg) return true;
+
+  const ownerId = settings.panelStaffOwnerId || msgOwner;
+  if (ownerId && interaction.user.id !== ownerId) {
+    await replyEphemeral(interaction, {
+      content: `🔒 Only <@${ownerId}> (who ran \`/panel\`) can edit this Control Center. An Admin can run \`/panel\` to open their own.`
+    });
+    return false;
+  }
+  return true;
+}
+
 export async function errorReply(interaction, error) {
   console.error(error);
   const message = error.userMessage || 'Something went wrong. Staff should check the bot logs.';
 
   try {
-    await replyEphemeral(interaction, { content: `❌ ${message}` });
+    const isPublicUpdate = interaction.deferred
+      && !interaction.ephemeral
+      && !interaction.isChatInputCommand?.()
+      && !interaction.message?.flags?.has?.(MessageFlags.Ephemeral);
+    if (isPublicUpdate) {
+      await interaction.followUp({ content: `❌ ${message}`, flags: MessageFlags.Ephemeral });
+    } else {
+      await replyEphemeral(interaction, { content: `❌ ${message}` });
+    }
   } catch {
     // Interaction may have expired.
   }

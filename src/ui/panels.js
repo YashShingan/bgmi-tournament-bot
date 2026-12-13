@@ -245,9 +245,9 @@ export async function buildMemberPanelPayload(guildId) {
 }
 
 /**
- * Build the Slim Guided Components v2 Staff Control Center (6 focused buttons across 2 rows).
+ * Build the Slim Guided Staff Control Center payload (Embed + 2 rows so every sub-screen edits in-place).
  */
-export async function buildStaffPanelPayload(guildId) {
+export async function buildStaffPanelPayload(guildId, ownerOverride = null) {
   const [stats, settings] = await Promise.all([
     fetchGuildLiveStats(guildId),
     getGuildSettings(guildId)
@@ -255,6 +255,7 @@ export async function buildStaffPanelPayload(guildId) {
 
   const nextAction = resolveNextStaffAction(stats, settings);
   const progressStrip = buildProgressStrip(stats, settings);
+  const ownerId = ownerOverride || settings.panelStaffOwnerId;
 
   const eventSummary = stats.tournament
     ? `**Event:** ${stats.tournament.name} • **Stage:** ${stats.stage ? `${stats.stage.name} (Round ${stats.stage.round_number})` : 'None'}`
@@ -267,39 +268,40 @@ export async function buildStaffPanelPayload(guildId) {
     `Draft Scores: **${stats.draftResults}**`
   ].join(' • ');
 
-  const headerText = [
-    '# BGMI Staff Control Center',
-    progressStrip,
-    eventSummary,
-    counters,
-    `➡️ **Next Step:** ${nextAction.summary}`,
-    '-# Click **▶ Run Next** or open one of the 4 private workspaces below (only visible to you).'
-  ].join('\n');
+  const controllerLine = ownerId
+    ? `Controller: <@${ownerId}> *(only the command caller can navigate/edit this panel)*`
+    : 'Run `/panel` to claim Staff Control Center ownership.';
 
-  const container = new ContainerBuilder()
-    .setAccentColor(0xf0b232)
-    .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(truncate(headerText, 1800))
-    )
-    .addSeparatorComponents(s => s.setSpacing(SeparatorSpacingSize.Small))
-    .addActionRowComponents(
-      new ActionRowBuilder().addComponents(
+  const panelEmbed = embed(
+    'BGMI Staff Control Center',
+    [
+      progressStrip,
+      '',
+      eventSummary,
+      counters,
+      '',
+      `➡️ **Next Step:** ${nextAction.summary}`,
+      controllerLine
+    ].join('\n'),
+    0xf0b232
+  );
+
+  return {
+    content: null,
+    embeds: [panelEmbed],
+    components: [
+      row(
         btn('s:next_step', truncate(`▶ ${nextAction.label}`, 36), ButtonStyle.Success),
         btn('s:phase:setup', '1. Setup', ButtonStyle.Secondary),
         btn('s:phase:players', '2. Players', ButtonStyle.Secondary)
-      )
-    )
-    .addActionRowComponents(
-      new ActionRowBuilder().addComponents(
+      ),
+      row(
         btn('s:phase:lobbies', '3. Lobbies', ButtonStyle.Secondary),
         btn('s:phase:scores', '4. Scores & Bracket', ButtonStyle.Secondary),
         btn('s:guide', '📖 Interactive Guide', ButtonStyle.Primary)
       )
-    );
-
-  return {
-    components: [container],
-    flags: MessageFlags.IsComponentsV2,
+    ],
+    files: [],
     allowedMentions: { parse: [] }
   };
 }
@@ -378,18 +380,19 @@ export async function buildStaffPhasePayload(guildId, phase = 'setup') {
   }
 
   const navButtons = [
+    btn('s:home', '← Hub', ButtonStyle.Secondary),
     btn('s:phase:setup', '1. Setup', safePhase === 'setup' ? ButtonStyle.Success : ButtonStyle.Secondary),
     btn('s:phase:players', '2. Players', safePhase === 'players' ? ButtonStyle.Success : ButtonStyle.Secondary),
     btn('s:phase:lobbies', '3. Lobbies', safePhase === 'lobbies' ? ButtonStyle.Success : ButtonStyle.Secondary),
-    btn('s:phase:scores', '4. Scores', safePhase === 'scores' ? ButtonStyle.Success : ButtonStyle.Secondary),
-    btn('s:guide', '📖 Guide', ButtonStyle.Primary)
+    btn('s:phase:scores', '4. Scores', safePhase === 'scores' ? ButtonStyle.Success : ButtonStyle.Secondary)
   ];
 
   const card = embed(title, desc, 0xf0b232).setFooter({
-    text: 'Private workspace — switch tabs below without changing the pinned panel.'
+    text: 'All changes edit this message in-place — click ← Hub anytime to return.'
   });
 
   return {
+    content: null,
     embeds: [card],
     components: [row(...actionButtons), row(...navButtons)],
     files: []
@@ -399,22 +402,26 @@ export async function buildStaffPhasePayload(guildId, phase = 'setup') {
 /**
  * Silently update stored Member and Staff panels when state changes.
  */
-export async function refreshPanels(client, guildId) {
+export async function refreshPanels(client, guildId, options = {}) {
   if (!client?.isReady() || !guildId) return;
+  const { skipStaffPanel = false } = options;
   const settings = await getGuildSettings(guildId);
 
   const targets = [
-    {
-      channelId: settings.panelStaffChannelId,
-      messageId: settings.panelStaffMessageId,
-      build: () => buildStaffPanelPayload(guildId)
-    },
     {
       channelId: settings.panelMemberChannelId,
       messageId: settings.panelMemberMessageId,
       build: () => buildMemberPanelPayload(guildId)
     }
   ];
+
+  if (!skipStaffPanel) {
+    targets.push({
+      channelId: settings.panelStaffChannelId,
+      messageId: settings.panelStaffMessageId,
+      build: () => buildStaffPanelPayload(guildId)
+    });
+  }
 
   for (const target of targets) {
     if (!target.channelId || !target.messageId) continue;
@@ -563,10 +570,10 @@ export function buildStaffGuidePayload(page = 1) {
       ButtonStyle.Success
     ),
     btn('s:guide_page:1', '1', safePage === 1 ? ButtonStyle.Primary : ButtonStyle.Secondary),
-    btn('s:guide_page:5', '5', safePage === 5 ? ButtonStyle.Primary : ButtonStyle.Secondary)
+    btn('s:home', '← Hub', ButtonStyle.Secondary)
   ];
 
-  return { embeds: [guide], components: [row(...navButtons)], files: [] };
+  return { content: null, embeds: [guide], components: [row(...navButtons)], files: [] };
 }
 
 export function buildPlayerGuidePayload() {

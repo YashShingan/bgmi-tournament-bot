@@ -265,7 +265,26 @@ test('buildBracketSvg and renderSvgToPng generate valid stage progression PNG bu
   assert.equal(svg.includes('<svg'), true);
   assert.equal(svg.includes('Winter Cup'), true);
   assert.equal(svg.includes('Qualifiers'), true);
+  assert.equal(svg.includes('y="162"'), true);
   const png = renderSvgToPng(svg);
   assert.equal(Buffer.isBuffer(png), true);
   assert.equal(png.subarray(0, 4).toString('hex'), '89504e47');
+
+  const compactSvg = buildBracketSvg({
+    tournament: { name: 'Compact Cup', status: 'ACTIVE' },
+    champion: null,
+    stages: [{
+      roundNumber: 1,
+      name: 'Qualifiers',
+      status: 'ACTIVE',
+      topN: null,
+      qualifiedCount: 0,
+      eliminatedCount: 0,
+      lobbies: [],
+      qualifications: [],
+      topStandings: []
+    }]
+  });
+  assert.equal(compactSvg.includes('width="762"'), true);
+  assert.equal(compactSvg.includes('y="162"'), true);
 });
