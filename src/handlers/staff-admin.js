@@ -427,8 +427,8 @@ async function buildAdminMatchesPagePayload(guildId, page = 0) {
  * Handle buttons belonging to new Staff/Admin management & guide flows.
  * Returns true if handled.
  */
-export async function handleStaffAdminButton(interaction, client) {
-  const id = interaction.customId;
+export async function handleStaffAdminButton(interaction, client, customIdOverride = null) {
+  const id = customIdOverride || interaction.customId;
 
   /* Modals that must NOT defer first */
   if (id === 'settings:rules_modal') {
@@ -783,6 +783,8 @@ export async function handleStaffAdminButton(interaction, client) {
           [
             `Add these URLs as **Browser Sources** in OBS Studio (e.g. \`1920x1080\`):`,
             `• **OBS Broadcast Studio Room (Scene Builder):** \`${base}/studio\``,
+            `• **Visual Bracket Tree Overlay:** \`${base}/overlay?mode=bracket\``,
+            `• **Visual Bracket Progression Diagram:** \`${base}/brackets\``,
             `• **Auto-Rotating Broadcast HUD (All-in-One):** \`${base}/overlay?mode=hud&cycle=12\``,
             `• **Latest Match WWCD Recap:** \`${base}/overlay?mode=match_result\``,
             `• **Live Standings Overlay (Transparent):** \`${base}/overlay?mode=leaderboard&limit=16\``,

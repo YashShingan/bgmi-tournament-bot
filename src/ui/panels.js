@@ -11,35 +11,107 @@ import { one } from '../db.js';
 import { getGuildSettings } from '../settings.js';
 import { activeStage, activeTournament, btn, embed, row, truncate } from '../shared.js';
 
-function nextStepHint(stats) {
+/**
+ * Determine the single highest-priority next action for the guided Staff Hub.
+ */
+export function resolveNextStaffAction(stats, settings) {
+  if (!settings?.staffChannelId || !settings?.publicChannelId) {
+    return {
+      label: 'Configure Channels',
+      actionId: 's:settings',
+      isModal: false,
+      summary: 'Admin: pick Staff & Public Announcements channels in Bot Settings.'
+    };
+  }
   if (!stats.tournament) {
-    return 'Admin: click **New Event** to start an active tournament & Round 1.';
+    return {
+      label: 'New Event',
+      actionId: 's:create_tournament',
+      isModal: true,
+      summary: 'Admin: click Run Next Step to start your tournament & Round 1.'
+    };
   }
   if (stats.pendingVerifications > 0) {
-    return `Mod: open **Verify Queue** to review **${stats.pendingVerifications}** pending player(s).`;
+    return {
+      label: `Verify Queue (${stats.pendingVerifications})`,
+      actionId: 's:verification_queue',
+      isModal: false,
+      summary: `Mod: review ${stats.pendingVerifications} pending player BGMI ID(s).`
+    };
   }
   if (stats.pendingForms > 0) {
-    return `Mod: open **Form Queue** to review **${stats.pendingForms}** Google Form entry.`;
+    return {
+      label: `Form Queue (${stats.pendingForms})`,
+      actionId: 's:import_queue',
+      isModal: false,
+      summary: `Mod: review ${stats.pendingForms} queued Google Form registration(s).`
+    };
   }
   if (stats.lockedTeams === 0) {
-    return 'Players: verify BGMI ID, create teams, and click **Finalize Roster**.';
+    return {
+      label: 'Players & Teams',
+      actionId: 's:phase:players',
+      isModal: false,
+      summary: 'Wait for verified captains to create teams and click Finalize Roster.'
+    };
   }
   if (stats.draftMatches === 0 && stats.publishedMatches === 0) {
-    return `Mod: **${stats.lockedTeams}** team(s) locked! Click **Plan Lobbies** to build matches.`;
+    return {
+      label: 'Plan Lobbies',
+      actionId: 's:generate_day_plan',
+      isModal: true,
+      summary: `Mod: ${stats.lockedTeams} locked team(s) ready — build match lobbies next.`
+    };
   }
   if (stats.draftMatches > 0) {
-    return `Mod: check **Brackets**, then click **Publish Day** for **${stats.draftMatches}** draft match(es).`;
+    return {
+      label: `Publish Day (${stats.draftMatches})`,
+      actionId: 's:publish_schedule',
+      isModal: true,
+      summary: `Mod: check Brackets diagram, then publish ${stats.draftMatches} draft match(es).`
+    };
   }
   if (stats.missingCredentials > 0) {
-    return `Mod: click **Room ID/Pass** to enter credentials for **${stats.missingCredentials}** match(es).`;
+    return {
+      label: `Room ID/Pass (${stats.missingCredentials})`,
+      actionId: 's:lobby_credentials',
+      isModal: false,
+      summary: `Mod: set Room ID & Password for ${stats.missingCredentials} live match(es).`
+    };
   }
   if (stats.draftResults > 0) {
-    return `Mod: click **Publish Scores** to release **${stats.draftResults}** draft result set(s).`;
+    return {
+      label: `Publish Scores (${stats.draftResults})`,
+      actionId: 's:publish_results',
+      isModal: false,
+      summary: `Mod: review & publish ${stats.draftResults} draft match result(s).`
+    };
   }
-  return 'Mod: click **Upload Scores** after matches, or Admin: click **Next Round** when stage ends.';
+  return {
+    label: 'Scores & Brackets',
+    actionId: 's:phase:scores',
+    isModal: false,
+    summary: 'Mod: upload match CSV scores after games finish, or Admin: Advance Round.'
+  };
 }
 
-async function fetchGuildLiveStats(guildId) {
+function buildProgressStrip(stats, settings) {
+  const setupDone = Boolean(settings.staffChannelId && settings.publicChannelId && stats.tournament);
+  const playersDone = stats.lockedTeams > 0;
+  const lobbiesDone = stats.publishedMatches > 0 && stats.missingCredentials === 0;
+  const scoresDone = stats.publishedResults > 0;
+  const bracketDone = (stats.stage?.roundNumber || 1) > 1;
+
+  const s1 = setupDone ? '✅ Setup' : '🔄 Setup';
+  const s2 = playersDone ? '✅ Players' : stats.tournament ? '🔄 Players' : '⏳ Players';
+  const s3 = lobbiesDone ? '✅ Lobbies' : (stats.draftMatches > 0 || stats.publishedMatches > 0) ? '🔄 Lobbies' : '⏳ Lobbies';
+  const s4 = scoresDone ? '✅ Scores' : (stats.draftResults > 0 || stats.publishedMatches > 0) ? '🔄 Scores' : '⏳ Scores';
+  const s5 = bracketDone ? '✅ Bracket' : '⏳ Bracket';
+
+  return `${s1}  ➔  ${s2}  ➔  ${s3}  ➔  ${s4}  ➔  ${s5}`;
+}
+
+export async function fetchGuildLiveStats(guildId) {
   const tournament = await activeTournament(guildId);
   const stage = tournament ? await activeStage(tournament.id) : null;
 
@@ -62,6 +134,7 @@ async function fetchGuildLiveStats(guildId) {
   let publishedMatches = 0;
   let missingCredentials = 0;
   let draftResults = 0;
+  let publishedResults = 0;
 
   if (tournament) {
     const teamStats = await one(
@@ -91,13 +164,16 @@ async function fetchGuildLiveStats(guildId) {
     missingCredentials = matchStats?.missing_cred_cnt || 0;
 
     const resultStats = await one(
-      `SELECT COUNT(DISTINCT r.match_id)::int AS cnt
+      `SELECT
+         COUNT(DISTINCT r.match_id) FILTER (WHERE r.status = 'DRAFT')::int AS draft_cnt,
+         COUNT(DISTINCT r.match_id) FILTER (WHERE r.status = 'PUBLISHED')::int AS pub_cnt
        FROM results r
        JOIN matches m ON m.id = r.match_id
-       WHERE m.stage_id = $1 AND r.status = 'DRAFT'`,
+       WHERE m.stage_id = $1`,
       [stage.id]
     );
-    draftResults = resultStats?.cnt || 0;
+    draftResults = resultStats?.draft_cnt || 0;
+    publishedResults = resultStats?.pub_cnt || 0;
   }
 
   return {
@@ -110,7 +186,8 @@ async function fetchGuildLiveStats(guildId) {
     draftMatches,
     publishedMatches,
     missingCredentials,
-    draftResults
+    draftResults,
+    publishedResults
   };
 }
 
@@ -157,7 +234,7 @@ export async function buildMemberPanelPayload(guildId) {
         btn('m:my_schedule', 'My Schedule', ButtonStyle.Success),
         btn('m:my_results', 'My Results', ButtonStyle.Secondary),
         btn('m:standings', 'Standings', ButtonStyle.Secondary),
-        btn('m:brackets', 'Brackets', ButtonStyle.Secondary)
+        btn('m:brackets', 'Brackets & Diagram', ButtonStyle.Secondary)
       )
     );
 
@@ -168,35 +245,35 @@ export async function buildMemberPanelPayload(guildId) {
 }
 
 /**
- * Build the Components v2 Guided Staff Control Center payload.
+ * Build the Slim Guided Components v2 Staff Control Center (6 focused buttons across 2 rows).
  */
 export async function buildStaffPanelPayload(guildId) {
-  const stats = await fetchGuildLiveStats(guildId);
-  const settings = await getGuildSettings(guildId);
+  const [stats, settings] = await Promise.all([
+    fetchGuildLiveStats(guildId),
+    getGuildSettings(guildId)
+  ]);
+
+  const nextAction = resolveNextStaffAction(stats, settings);
+  const progressStrip = buildProgressStrip(stats, settings);
 
   const eventSummary = stats.tournament
     ? `**Event:** ${stats.tournament.name} • **Stage:** ${stats.stage ? `${stats.stage.name} (Round ${stats.stage.round_number})` : 'None'}`
-    : '**Event:** None active — Admin: click **New Event** below.';
+    : '**Event:** None active yet.';
 
   const counters = [
-    `Pending Verify: **${stats.pendingVerifications}**`,
-    `Locked Teams: **${stats.lockedTeams}** (Draft: ${stats.draftTeams})`,
-    `Matches: **${stats.publishedMatches}** Live / **${stats.draftMatches}** Draft`,
+    `Verify: **${stats.pendingVerifications}**`,
+    `Teams: **${stats.lockedTeams}** locked`,
+    `Matches: **${stats.publishedMatches}** live / **${stats.draftMatches}** draft`,
     `Draft Scores: **${stats.draftResults}**`
-  ].join(' • ');
-
-  const channelSummary = [
-    `Staff Ch: ${settings.staffChannelId ? `<#${settings.staffChannelId}>` : '_Unset_'}`,
-    `Public Ch: ${settings.publicChannelId ? `<#${settings.publicChannelId}>` : '_Unset_'}`,
-    `Auto-Post: **${settings.autoAnnounce ? 'ON' : 'OFF'}**`
   ].join(' • ');
 
   const headerText = [
     '# BGMI Staff Control Center',
+    progressStrip,
     eventSummary,
     counters,
-    `-# ${channelSummary}`,
-    `➡️ **Next Step:** ${nextStepHint(stats)}`
+    `➡️ **Next Step:** ${nextAction.summary}`,
+    '-# Click **▶ Run Next** or open one of the 4 private workspaces below (only visible to you).'
   ].join('\n');
 
   const container = new ContainerBuilder()
@@ -205,61 +282,18 @@ export async function buildStaffPanelPayload(guildId) {
       new TextDisplayBuilder().setContent(truncate(headerText, 1800))
     )
     .addSeparatorComponents(s => s.setSpacing(SeparatorSpacingSize.Small))
-    .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(
-        '### 1️⃣ Players & Teams\n-# **Mod:** Verify Queue, Form Queue • **Admin:** Manage Teams, New Event'
+    .addActionRowComponents(
+      new ActionRowBuilder().addComponents(
+        btn('s:next_step', truncate(`▶ ${nextAction.label}`, 36), ButtonStyle.Success),
+        btn('s:phase:setup', '1. Setup', ButtonStyle.Secondary),
+        btn('s:phase:players', '2. Players', ButtonStyle.Secondary)
       )
     )
     .addActionRowComponents(
       new ActionRowBuilder().addComponents(
-        btn('s:verification_queue', 'Verify Queue', ButtonStyle.Primary),
-        btn('s:import_queue', 'Form Queue', ButtonStyle.Secondary),
-        btn('s:manage_teams', 'Manage Teams', ButtonStyle.Secondary),
-        btn('s:create_tournament', 'New Event', ButtonStyle.Primary)
-      )
-    )
-    .addSeparatorComponents(s => s.setSpacing(SeparatorSpacingSize.Small))
-    .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(
-        '### 2️⃣ Lobbies & Room Passwords\n-# **Mod:** Plan Lobbies -> check Brackets -> Publish Day -> Room ID/Pass • **Admin:** Edit Matches'
-      )
-    )
-    .addActionRowComponents(
-      new ActionRowBuilder().addComponents(
-        btn('s:generate_day_plan', 'Plan Lobbies', ButtonStyle.Primary),
-        btn('s:publish_schedule', 'Publish Day', ButtonStyle.Success),
-        btn('s:lobby_credentials', 'Room ID/Pass', ButtonStyle.Secondary),
-        btn('s:edit_matches', 'Edit Matches', ButtonStyle.Secondary)
-      )
-    )
-    .addSeparatorComponents(s => s.setSpacing(SeparatorSpacingSize.Small))
-    .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(
-        '### 3️⃣ Scores & Brackets\n-# **Mod:** Upload Scores, Publish Scores, Brackets • **Admin:** Next Round, Fix Scores'
-      )
-    )
-    .addActionRowComponents(
-      new ActionRowBuilder().addComponents(
-        btn('s:upload_results', 'Upload Scores', ButtonStyle.Primary),
-        btn('s:publish_results', 'Publish Scores', ButtonStyle.Success),
-        btn('s:brackets', 'Brackets', ButtonStyle.Secondary),
-        btn('s:advance_bracket', 'Next Round', ButtonStyle.Danger),
-        btn('s:amend_results', 'Fix Scores', ButtonStyle.Secondary)
-      )
-    )
-    .addSeparatorComponents(s => s.setSpacing(SeparatorSpacingSize.Small))
-    .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(
-        '### ⚙️ Announcements, Settings & Help\n-# New to the bot? Click **Staff Guide** for a 5-step interactive walkthrough.'
-      )
-    )
-    .addActionRowComponents(
-      new ActionRowBuilder().addComponents(
-        btn('s:post_public', 'Post Board', ButtonStyle.Secondary),
-        btn('s:settings', 'Bot Settings', ButtonStyle.Secondary),
-        btn('s:audit_log', 'Audit Log', ButtonStyle.Secondary),
-        btn('s:guide', 'Staff Guide', ButtonStyle.Primary),
-        btn('s:refresh', 'Refresh', ButtonStyle.Secondary)
+        btn('s:phase:lobbies', '3. Lobbies', ButtonStyle.Secondary),
+        btn('s:phase:scores', '4. Scores & Bracket', ButtonStyle.Secondary),
+        btn('s:guide', '📖 Interactive Guide', ButtonStyle.Primary)
       )
     );
 
@@ -267,6 +301,98 @@ export async function buildStaffPanelPayload(guildId) {
     components: [container],
     flags: MessageFlags.IsComponentsV2,
     allowedMentions: { parse: [] }
+  };
+}
+
+/**
+ * Build an ephemeral contextual Staff workspace for one tournament phase.
+ */
+export async function buildStaffPhasePayload(guildId, phase = 'setup') {
+  const safePhase = ['setup', 'players', 'lobbies', 'scores'].includes(phase) ? phase : 'setup';
+  const [stats, settings] = await Promise.all([
+    fetchGuildLiveStats(guildId),
+    getGuildSettings(guildId)
+  ]);
+
+  let title = '';
+  let desc = '';
+  let actionButtons = [];
+
+  if (safePhase === 'setup') {
+    title = '1️⃣ Phase 1 — Setup, Channels & Settings';
+    desc = [
+      `• **Staff Channel:** ${settings.staffChannelId ? `<#${settings.staffChannelId}>` : '⚠️ Not set'}`,
+      `• **Public Channel:** ${settings.publicChannelId ? `<#${settings.publicChannelId}>` : '⚠️ Not set'}`,
+      `• **Auto-Post:** **${settings.autoAnnounce ? 'ON' : 'OFF'}** • **Live Stream:** ${settings.streamUrl ? 'Configured' : '_Not set_'}`,
+      `• **Active Event:** ${stats.tournament ? `**${stats.tournament.name}**` : '_None — click New Event_'}`
+    ].join('\n');
+    actionButtons = [
+      btn('s:create_tournament', 'New Event (Admin)', ButtonStyle.Primary),
+      btn('s:settings', 'Bot Settings (Admin)', ButtonStyle.Secondary),
+      btn('s:post_public', 'Post Board', ButtonStyle.Secondary),
+      btn('s:audit_log', 'Audit Log', ButtonStyle.Secondary),
+      btn('s:refresh', 'Refresh Main Panel', ButtonStyle.Secondary)
+    ];
+  } else if (safePhase === 'players') {
+    title = '2️⃣ Phase 2 — Player Verification & Squads';
+    desc = [
+      `• **Pending Verifications:** **${stats.pendingVerifications}** (Mods review here)`,
+      `• **Pending Google Forms:** **${stats.pendingForms}**`,
+      `• **Teams:** **${stats.lockedTeams}** locked • **${stats.draftTeams}** draft`,
+      '-# Approved players verify once, create a team, and click **Finalize Roster**.'
+    ].join('\n');
+    actionButtons = [
+      btn('s:verification_queue', `Verify Queue (${stats.pendingVerifications})`, ButtonStyle.Primary),
+      btn('s:import_queue', `Form Queue (${stats.pendingForms})`, ButtonStyle.Secondary),
+      btn('s:manage_teams', 'Manage Teams (Admin)', ButtonStyle.Secondary)
+    ];
+  } else if (safePhase === 'lobbies') {
+    title = '3️⃣ Phase 3 — Lobbies, Publish & Room Passwords';
+    desc = [
+      `• **Draft Matches:** **${stats.draftMatches}** (review in Brackets before publishing)`,
+      `• **Published Matches:** **${stats.publishedMatches}**`,
+      `• **Missing Room ID/Pass:** **${stats.missingCredentials}**`,
+      '-# Flow: **Plan Lobbies** ➔ check **Brackets** ➔ **Publish Day** ➔ **Room ID/Pass**.'
+    ].join('\n');
+    actionButtons = [
+      btn('s:generate_day_plan', 'Plan Lobbies', ButtonStyle.Primary),
+      btn('s:publish_schedule', 'Publish Day', ButtonStyle.Success),
+      btn('s:lobby_credentials', `Room ID/Pass (${stats.missingCredentials})`, ButtonStyle.Secondary),
+      btn('s:brackets', 'Brackets & Diagram', ButtonStyle.Secondary),
+      btn('s:edit_matches', 'Edit Matches (Admin)', ButtonStyle.Secondary)
+    ];
+  } else {
+    title = '4️⃣ Phase 4 — Match Scores, Standings & Brackets';
+    desc = [
+      `• **Active Stage:** ${stats.stage ? `**${stats.stage.name}** (Round ${stats.stage.round_number})` : '_No active stage_'}`,
+      `• **Draft Result Sets:** **${stats.draftResults}** • **Published Result Sets:** **${stats.publishedResults}**`,
+      '-# Flow: **Upload Scores** (`TAG,rank,kills`) ➔ **Publish Scores** ➔ inspect **Brackets** ➔ **Next Round**.'
+    ].join('\n');
+    actionButtons = [
+      btn('s:upload_results', 'Upload Scores', ButtonStyle.Primary),
+      btn('s:publish_results', `Publish Scores (${stats.draftResults})`, ButtonStyle.Success),
+      btn('s:brackets', 'Brackets & Diagram', ButtonStyle.Secondary),
+      btn('s:advance_bracket', 'Next Round (Admin)', ButtonStyle.Danger),
+      btn('s:amend_results', 'Fix Scores (Admin)', ButtonStyle.Secondary)
+    ];
+  }
+
+  const navButtons = [
+    btn('s:phase:setup', '1. Setup', safePhase === 'setup' ? ButtonStyle.Success : ButtonStyle.Secondary),
+    btn('s:phase:players', '2. Players', safePhase === 'players' ? ButtonStyle.Success : ButtonStyle.Secondary),
+    btn('s:phase:lobbies', '3. Lobbies', safePhase === 'lobbies' ? ButtonStyle.Success : ButtonStyle.Secondary),
+    btn('s:phase:scores', '4. Scores', safePhase === 'scores' ? ButtonStyle.Success : ButtonStyle.Secondary),
+    btn('s:guide', '📖 Guide', ButtonStyle.Primary)
+  ];
+
+  const card = embed(title, desc, 0xf0b232).setFooter({
+    text: 'Private workspace — switch tabs below without changing the pinned panel.'
+  });
+
+  return {
+    embeds: [card],
+    components: [row(...actionButtons), row(...navButtons)],
+    files: []
   };
 }
 
@@ -309,11 +435,12 @@ const STAFF_GUIDE_PAGES = [
   {
     title: 'Step 1 / 5 — Initial Setup (Admin)',
     color: 0x5865f2,
+    actionLabel: 'Open Bot Settings',
     desc: 'Do this once before players register (requires **Manage Server** permission).',
     fields: [
       {
         name: '1. Configure Bot Settings',
-        value: 'Click **Bot Settings** -> choose **Staff Channel** (reminders/alerts), **Public Announcements Channel** (schedules & standings), and your Discord **Roles** (`Mod`, `Verified`, `Qualified`, `Eliminated`, `Bracket Viewer`).'
+        value: 'Open **Bot Settings** -> choose **Staff Channel** (reminders/alerts), **Public Announcements Channel** (schedules & standings), and your Discord **Roles** (`Mod`, `Verified`, `Qualified`, `Eliminated`, `Bracket Viewer`).'
       },
       {
         name: '2. Post Panels Separately',
@@ -321,18 +448,19 @@ const STAFF_GUIDE_PAGES = [
       },
       {
         name: '3. Start the Tournament',
-        value: 'Click **New Event** -> enter tournament name, team size (e.g. `4`), max subs (`1`), nickname policy (`TAG_IGN`), and Stage 1 name (`Qualifiers`).'
+        value: 'Click **1. Setup -> New Event** -> enter tournament name, team size (e.g. `4`), max subs (`1`), nickname policy (`TAG_IGN`), and Stage 1 name (`Qualifiers`).'
       }
     ]
   },
   {
     title: 'Step 2 / 5 — Approving Players & Teams (Mod)',
     color: 0x23a55a,
+    actionLabel: 'Open Verify Queue',
     desc: 'Mods approve player IDs while captains build & lock squads.',
     fields: [
       {
         name: '1. Review Players (`Verify Queue`)',
-        value: 'When players click **Verify BGMI ID**, click **Verify Queue** and pick **Approve** or **Reject**. Approved players automatically get the `Verified` role.'
+        value: 'When players click **Verify BGMI ID**, open **Verify Queue** and pick **Approve** or **Reject**. Approved players automatically get the `Verified` role.'
       },
       {
         name: '2. Wait for Captains to Lock Rosters',
@@ -340,22 +468,23 @@ const STAFF_GUIDE_PAGES = [
       },
       {
         name: '3. Fix Mistakes (`Manage Teams` — Admin)',
-        value: 'Need to unlock a squad, kick a player, disband a duplicate team, or manually approve someone? Click **Manage Teams**.'
+        value: 'Need to unlock a squad, transfer captain, kick a player, or disband a duplicate team? Open **2. Players -> Manage Teams**.'
       }
     ]
   },
   {
     title: 'Step 3 / 5 — Lobbies & Room Passwords (Mod)',
     color: 0xf0b232,
-    desc: 'Generate lobbies safely as DRAFT first, check them, then publish.',
+    actionLabel: 'Launch Plan Lobbies',
+    desc: 'Generate lobbies safely as DRAFT first, inspect the visual bracket diagram, then publish.',
     fields: [
       {
         name: '1. Build Lobbies (`Plan Lobbies`)',
         value: 'Enter Date (`YYYY-MM-DD`), Start Time (`19:00`), and Mode:\n• **SPLIT** = reshuffles lobbies per match (recommended for 40+ teams).\n• **FIXED** = same teams stay in Lobby A/B/C for all matches that day.'
       },
       {
-        name: '2. Inspect Lobbies (`Brackets`)',
-        value: 'Click **Brackets** on the Staff Panel to inspect every lobby (`Lobby A`, `Lobby B`...) and all assigned teams before players see them.'
+        name: '2. Inspect Visual Brackets (`Brackets & Diagram`)',
+        value: 'Open **Brackets & Diagram** to view every lobby (`Lobby A`, `Lobby B`...) and download/inspect the stage progression diagram PNG before players see it.'
       },
       {
         name: '3. Publish & Enter Room (`Publish Day` -> `Room ID/Pass`)',
@@ -366,42 +495,44 @@ const STAFF_GUIDE_PAGES = [
   {
     title: 'Step 4 / 5 — Scores & Next Round (Mod -> Admin)',
     color: 0x38bdf8,
+    actionLabel: 'Open Upload Scores',
     desc: 'Upload match results, publish standings, and advance top teams.',
     fields: [
       {
         name: '1. Upload Results (`Upload Scores`)',
-        value: 'Pick a published match and paste **one line per team** in `TAG,rank,kills` format:\n```text\nNXG,1,12\nSOUL,2,8\nGODL,3,5\n```'
+        value: 'Pick a published match (pre-filled with assigned `[TAG],,`) and fill in rank and kills:\n```text\nNXG,1,12\nSOUL,2,8\nGODL,3,5\n```'
       },
       {
         name: '2. Publish (`Publish Scores`)',
-        value: 'Review the draft preview, then click **Publish Scores**. If `Auto-Post` is ON, standings post automatically to your Public Channel.'
+        value: 'Review the draft preview, then click **Publish Scores**. If `Auto-Post` is ON, standings post automatically to your Public Channel and OBS overlays refresh live.'
       },
       {
         name: '3. Advance (`Next Round` — Admin)',
-        value: 'When the stage ends, Admin clicks **Next Round**, enters how many teams qualify (`top_n`), names the next stage (`Semifinals`), and types `ADVANCE`.'
+        value: 'When the stage ends, Admin opens **4. Scores -> Next Round**, enters how many teams qualify (`top_n`), names the next stage (`Semifinals`), and types `ADVANCE`.'
       }
     ]
   },
   {
     title: 'Step 5 / 5 — Fixing Mistakes & Cheat Sheet',
     color: 0xf23f43,
+    actionLabel: 'Open Scores Drawer',
     desc: 'Quick fixes without touching code or the database.',
     fields: [
       {
         name: 'Wrong score published?',
-        value: 'Admin clicks **Fix Scores**, selects the match, edits the pre-filled CSV rows, and types `AMEND`. Old & new scores are saved in **Audit Log**.'
+        value: 'Admin opens **4. Scores -> Fix Scores**, selects the match, edits the pre-filled CSV rows, and types `AMEND`. Old & new scores are saved in **Audit Log**.'
       },
       {
-        name: 'Wrong match time or cancelled lobby?',
-        value: 'Admin clicks **Edit Matches** to reschedule date/time or delete a match.'
+        name: 'Wrong match time or no-show squad?',
+        value: 'Admin opens **3. Lobbies -> Edit Matches** to reschedule, **Ping Unchecked**, **Swap Team**, or delete a match.'
       },
       {
         name: 'Role/Nickname warning in Staff Channel?',
         value: 'Open **Server Settings -> Roles** and drag the **NGF bot** role **ABOVE** `Verified`, `Qualified`, `Eliminated`, and `Bracket Viewer` (server owners cannot be renamed by Discord bots).'
       },
       {
-        name: 'Animated Web Guide',
-        value: 'For an animated visual walkthrough + CSV score tester, open `docs/staff-guide.html` in any browser!'
+        name: 'Visual Docs & OBS Studio Room',
+        value: 'Open `docs/staff-guide.html` for an animated visual guide, or open `/studio` from **Bot Settings -> OBS / Stream Links** for live stream overlays.'
       }
     ]
   }
@@ -426,12 +557,16 @@ export function buildStaffGuidePayload(page = 1) {
       ButtonStyle.Primary,
       safePage >= STAFF_GUIDE_PAGES.length
     ),
-    btn('s:guide_page:1', '1', safePage === 1 ? ButtonStyle.Success : ButtonStyle.Secondary),
-    btn('s:guide_page:3', '3', safePage === 3 ? ButtonStyle.Success : ButtonStyle.Secondary),
-    btn('s:guide_page:5', '5', safePage === 5 ? ButtonStyle.Success : ButtonStyle.Secondary)
+    btn(
+      `s:guide_launch:${safePage}`,
+      `▶ ${data.actionLabel}`,
+      ButtonStyle.Success
+    ),
+    btn('s:guide_page:1', '1', safePage === 1 ? ButtonStyle.Primary : ButtonStyle.Secondary),
+    btn('s:guide_page:5', '5', safePage === 5 ? ButtonStyle.Primary : ButtonStyle.Secondary)
   ];
 
-  return { embeds: [guide], components: [row(...navButtons)] };
+  return { embeds: [guide], components: [row(...navButtons)], files: [] };
 }
 
 export function buildPlayerGuidePayload() {
@@ -457,7 +592,7 @@ export function buildPlayerGuidePayload() {
     },
     {
       name: 'Step 5 — Results & Brackets',
-      value: 'Use **My Results**, **Standings**, and **Brackets** anytime to check published scores and lobby groupings.'
+      value: 'Use **My Results**, **Standings**, and **Brackets & Diagram** anytime to check published scores and visual bracket progression.'
     }
   );
 

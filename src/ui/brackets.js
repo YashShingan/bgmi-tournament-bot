@@ -4,6 +4,8 @@ import {
   ButtonBuilder,
   ButtonStyle,
   ContainerBuilder,
+  MediaGalleryBuilder,
+  MediaGalleryItemBuilder,
   MessageFlags,
   SeparatorSpacingSize,
   StringSelectMenuBuilder,
@@ -12,6 +14,7 @@ import {
 
 import { one, q } from '../db.js';
 import { getGuildSettings } from '../settings.js';
+import { renderBracketDiagramPng } from './bracket-diagram.js';
 import {
   activeStage,
   btn,
@@ -263,7 +266,28 @@ export async function buildBracketsOverview(guildId, viewerDiscordId, options = 
     );
   }
 
-  return { embeds: [mainEmbed], components };
+  const files = [];
+  try {
+    const { buffer } = await renderBracketDiagramPng(guildId, { includeDraft: staffView });
+    files.push(new AttachmentBuilder(buffer, { name: 'bracket-diagram.png' }));
+    mainEmbed.setImage('attachment://bracket-diagram.png');
+  } catch (error) {
+    console.error('Could not render bracket PNG:', error);
+  }
+
+  const publicBase = String(process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  if (/^https?:\/\/\S+$/i.test(publicBase) && components.length < 5) {
+    components.push(
+      row(
+        new ButtonBuilder()
+          .setLabel('Open Interactive Diagram')
+          .setStyle(ButtonStyle.Link)
+          .setURL(`${publicBase}/brackets`)
+      )
+    );
+  }
+
+  return { embeds: [mainEmbed], components, files };
 }
 
 /**
@@ -301,6 +325,21 @@ export async function buildPublicBracketsBoard(guildId, stageId = null) {
       )
     );
 
+  const files = [];
+  try {
+    const { buffer } = await renderBracketDiagramPng(guildId, { includeDraft: false });
+    files.push(new AttachmentBuilder(buffer, { name: 'bracket-diagram.png' }));
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems(
+        new MediaGalleryItemBuilder()
+          .setURL('attachment://bracket-diagram.png')
+          .setDescription(`${tournament.name} visual stage progression`)
+      )
+    );
+  } catch (error) {
+    console.error('Could not render public bracket PNG:', error);
+  }
+
   if (lobbies.length) {
     container.addSeparatorComponents(s => s.setSpacing(SeparatorSpacingSize.Small));
     const lobbyChunks = chunk(lobbies.slice(0, 12), 4);
@@ -332,10 +371,27 @@ export async function buildPublicBracketsBoard(guildId, stageId = null) {
     );
   }
 
+  const actionButtons = [];
+  const publicBase = String(process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  if (/^https?:\/\/\S+$/i.test(publicBase)) {
+    actionButtons.push(
+      new ButtonBuilder().setLabel('Interactive Diagram').setStyle(ButtonStyle.Link).setURL(`${publicBase}/brackets`)
+    );
+  }
+  if (settings.streamUrl && /^https?:\/\//i.test(settings.streamUrl)) {
+    actionButtons.push(
+      new ButtonBuilder().setLabel('Watch Live Stream').setStyle(ButtonStyle.Link).setURL(settings.streamUrl)
+    );
+  }
+  if (actionButtons.length) {
+    container.addActionRowComponents(new ActionRowBuilder().addComponents(...actionButtons));
+  }
+
   return {
     components: [container],
     flags: MessageFlags.IsComponentsV2,
-    allowedMentions: { parse: [] }
+    allowedMentions: { parse: [] },
+    files
   };
 }
 

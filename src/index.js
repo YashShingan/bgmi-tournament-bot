@@ -55,7 +55,10 @@ import {
   buildMemberPanelPayload,
   buildStaffGuidePayload,
   buildStaffPanelPayload,
-  refreshPanels
+  buildStaffPhasePayload,
+  fetchGuildLiveStats,
+  refreshPanels,
+  resolveNextStaffAction
 } from './ui/panels.js';
 import {
   buildBracketsOverview,
@@ -983,9 +986,28 @@ async function handleCommand(interaction) {
 }
 
 async function handleButton(interaction) {
-  const id = interaction.customId;
+  let id = interaction.customId;
+  if (id === 's:next_step') {
+    if (!await requireStaff(interaction)) return;
+    const [stats, settings] = await Promise.all([
+      fetchGuildLiveStats(interaction.guildId),
+      getGuildSettings(interaction.guildId)
+    ]);
+    id = resolveNextStaffAction(stats, settings).actionId;
+  } else if (id.startsWith('s:guide_launch:')) {
+    if (!await requireStaff(interaction)) return;
+    const pageNum = Number(id.slice('s:guide_launch:'.length)) || 1;
+    const pageActionMap = {
+      1: 's:settings',
+      2: 's:verification_queue',
+      3: 's:generate_day_plan',
+      4: 's:upload_results',
+      5: 's:phase:scores'
+    };
+    id = pageActionMap[pageNum] || 's:phase:setup';
+  }
 
-  if (await handleStaffAdminButton(interaction, client)) return;
+  if (await handleStaffAdminButton(interaction, client, id)) return;
 
   /* Buttons that must call showModal directly, without deferring. */
 
@@ -1149,7 +1171,8 @@ async function handleButton(interaction) {
     'team:disband:',
     'team:disband_confirm:'
   ];
-  if (inPlacePlayerStaffButtons.some(p => id.startsWith(p))) {
+  const isEphemeralSource = Boolean(interaction.message?.flags?.has?.(1 << 6));
+  if (inPlacePlayerStaffButtons.some(p => id.startsWith(p)) || (id.startsWith('s:phase:') && isEphemeralSource)) {
     await deferInPlace(interaction);
   } else {
     await deferEphemeral(interaction);
@@ -1328,6 +1351,12 @@ async function handleButton(interaction) {
       staffView: false
     });
     return replyEphemeral(interaction, payload);
+  }
+
+  if (id.startsWith('s:phase:')) {
+    if (!await requireStaff(interaction)) return;
+    const phase = id.slice('s:phase:'.length);
+    return replyEphemeral(interaction, await buildStaffPhasePayload(interaction.guildId, phase));
   }
 
   if (id === 's:verification_queue' || id.startsWith('s:verify_page:')) {

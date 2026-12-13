@@ -13,7 +13,12 @@ import {
   seededOrder
 } from '../src/shared.js';
 import { encryptSecret, decryptSecret } from '../src/crypto.js';
-import { buildPlayerGuidePayload, buildStaffGuidePayload } from '../src/ui/panels.js';
+import {
+  buildPlayerGuidePayload,
+  buildStaffGuidePayload,
+  resolveNextStaffAction
+} from '../src/ui/panels.js';
+import { buildBracketSvg, renderSvgToPng } from '../src/ui/bracket-diagram.js';
 import { buildPublicChampionBoard } from '../src/ui/brackets.js';
 import { notifyBroadcastUpdate, registerBroadcastRoutes } from '../src/web/broadcast.js';
 import { getGuildSettings } from '../src/settings.js';
@@ -176,7 +181,7 @@ test('getGuildSettings uses the passed transaction client directly', async () =>
   assert.equal(s.autoThreads, true);
 });
 
-test('broadcast web routes serve valid HTML and inline scripts on /overlay, /standings, /casters, and /studio', async () => {
+test('broadcast web routes serve valid HTML and inline scripts on /overlay, /standings, /casters, /studio, and /brackets', async () => {
   const app = express();
   registerBroadcastRoutes(app);
 
@@ -186,7 +191,7 @@ test('broadcast web routes serve valid HTML and inline scripts on /overlay, /sta
 
   try {
     const { port } = server.address();
-    for (const route of ['/overlay', '/standings', '/casters', '/studio']) {
+    for (const route of ['/overlay', '/standings', '/casters', '/studio', '/brackets']) {
       const res = await fetch(`http://127.0.0.1:${port}${route}`);
       assert.equal(res.status, 200);
       const html = await res.text();
@@ -197,10 +202,70 @@ test('broadcast web routes serve valid HTML and inline scripts on /overlay, /sta
       if (route === '/overlay') {
         assert.equal(html.includes('match_result'), true);
         assert.equal(html.includes("mode === 'hud'"), true);
+        assert.equal(html.includes("activeMode === 'bracket'"), true);
         assert.equal(html.includes('cutline-row'), true);
       }
     }
   } finally {
     await new Promise(resolve => server.close(resolve));
   }
+});
+
+test('resolveNextStaffAction guides staff cleanly through each tournament stage', () => {
+  const baseSettings = { staffChannelId: 'ch1', publicChannelId: 'ch2' };
+  assert.equal(resolveNextStaffAction({}, {}).actionId, 's:settings');
+  assert.equal(resolveNextStaffAction({ tournament: null }, baseSettings).actionId, 's:create_tournament');
+  assert.equal(resolveNextStaffAction({ tournament: { id: 't1' }, pendingVerifications: 2 }, baseSettings).actionId, 's:verification_queue');
+  assert.equal(resolveNextStaffAction({ tournament: { id: 't1' }, pendingVerifications: 0, pendingForms: 1 }, baseSettings).actionId, 's:import_queue');
+  assert.equal(resolveNextStaffAction({ tournament: { id: 't1' }, pendingVerifications: 0, pendingForms: 0, lockedTeams: 16, draftMatches: 0, publishedMatches: 0 }, baseSettings).actionId, 's:generate_day_plan');
+  assert.equal(resolveNextStaffAction({ tournament: { id: 't1' }, pendingVerifications: 0, pendingForms: 0, lockedTeams: 16, draftMatches: 3, publishedMatches: 0 }, baseSettings).actionId, 's:publish_schedule');
+  assert.equal(resolveNextStaffAction({ tournament: { id: 't1' }, pendingVerifications: 0, pendingForms: 0, lockedTeams: 16, draftMatches: 0, publishedMatches: 3, missingCredentials: 2 }, baseSettings).actionId, 's:lobby_credentials');
+  assert.equal(resolveNextStaffAction({ tournament: { id: 't1' }, pendingVerifications: 0, pendingForms: 0, lockedTeams: 16, draftMatches: 0, publishedMatches: 3, missingCredentials: 0, draftResults: 1 }, baseSettings).actionId, 's:publish_results');
+});
+
+test('buildBracketSvg and renderSvgToPng generate valid stage progression PNG buffers', () => {
+  const svg = buildBracketSvg({
+    tournament: { name: 'Winter Cup', status: 'ACTIVE' },
+    champion: null,
+    stages: [
+      {
+        roundNumber: 1,
+        name: 'Qualifiers',
+        status: 'COMPLETED',
+        topN: 16,
+        qualifiedCount: 16,
+        eliminatedCount: 24,
+        lobbies: [
+          {
+            lobbyName: 'A',
+            matchCount: 3,
+            publishedCount: 3,
+            draftCount: 0,
+            checkedInCount: 18,
+            totalSlots: 20,
+            teams: [{ tag: 'NXG' }, { tag: 'SOUL' }, { tag: 'GODL' }]
+          }
+        ],
+        qualifications: [{ status: 'QUALIFIED', position: 1, tag: 'NXG', totalPoints: 52 }],
+        topStandings: []
+      },
+      {
+        roundNumber: 2,
+        name: 'Finals',
+        status: 'ACTIVE',
+        topN: null,
+        qualifiedCount: 0,
+        eliminatedCount: 0,
+        lobbies: [],
+        qualifications: [],
+        topStandings: []
+      }
+    ]
+  });
+  assert.equal(svg.includes('<svg'), true);
+  assert.equal(svg.includes('Winter Cup'), true);
+  assert.equal(svg.includes('Qualifiers'), true);
+  const png = renderSvgToPng(svg);
+  assert.equal(Buffer.isBuffer(png), true);
+  assert.equal(png.subarray(0, 4).toString('hex'), '89504e47');
 });

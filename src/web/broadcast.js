@@ -3,6 +3,7 @@ import { config } from '../config.js';
 import { one, q } from '../db.js';
 import { getGuildSettings } from '../settings.js';
 import { activeStage, activeTournament, formatWhen, standingsRows } from '../shared.js';
+import { fetchBracketTreeData } from '../ui/bracket-diagram.js';
 
 const bus = new EventEmitter();
 bus.setMaxListeners(100);
@@ -377,6 +378,31 @@ function renderOverlayHtml() {
       display: flex;
       justify-content: space-between;
     }
+    .bracket-flow {
+      display: flex;
+      gap: 14px;
+      padding: 16px;
+      align-items: flex-start;
+      overflow-x: auto;
+    }
+    .b-stage {
+      min-width: 205px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+    }
+    .b-stage.active { border-color: var(--accent); }
+    .b-stage h4 { margin: 0 0 8px; font-size: 0.85rem; text-transform: uppercase; }
+    .b-box {
+      background: rgba(15, 20, 34, 0.8);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 7px;
+      padding: 6px 8px;
+      font-size: 0.75rem;
+      margin-bottom: 6px;
+    }
+    .b-arrow { align-self: center; font-size: 1.3rem; color: var(--gold); font-weight: 900; }
   </style>
 </head>
 <body>
@@ -415,6 +441,7 @@ function renderOverlayHtml() {
     }
 
     let lastData = null;
+    let lastBracket = null;
     let hudIndex = 0;
 
     function getHudScenes(data) {
@@ -441,6 +468,25 @@ function renderOverlayHtml() {
       const hudFooter = hudMeta
         ? '<div class="hud-foot"><span>HUD • ' + esc(hudMeta.label) + '</span><span>Scene ' + (hudMeta.index + 1) + '/' + hudMeta.total + '</span></div>'
         : '';
+
+      if (activeMode === 'bracket') {
+        const b = lastBracket;
+        if (!b || !b.tournament || !b.stages?.length) {
+          return '<div class="board" style="width:940px;"><div class="board-head"><h1>' + esc(data.tournament.name) + ' — Visual Bracket</h1><span class="live-pill"><span class="live-dot"></span>' + statusBadge + '</span></div><div style="padding:18px;color:#94a3b8;">Waiting for tournament stages...</div></div>';
+        }
+        const cols = b.stages.map((s, idx) => {
+          const cards = s.lobbies.slice(0, 4).map(l =>
+            '<div class="b-box"><strong>Lobby ' + esc(l.lobbyName) + '</strong> (' + l.matchCount + 'M)<div style="color:#94a3b8;margin-top:2px;">' + l.teams.slice(0, 4).map(t => '[' + esc(t.tag) + ']').join(' ') + '</div></div>'
+          ).join('') || '<div class="b-box" style="color:#94a3b8;">Lobbies TBA</div>';
+          const topList = s.topStandings.slice(0, 3).map(r => '#' + r.rank + ' [' + esc(r.tag) + '] ' + r.totalPoints + 'p').join(' • ');
+          const arrow = '<div class="b-arrow">➔</div>';
+          return '<div class="b-stage ' + (s.status === 'ACTIVE' ? 'active' : '') + '"><h4>R' + s.roundNumber + ': ' + esc(s.name) + '</h4>' + cards + (topList ? '<div style="font-size:0.7rem;color:#f5b942;margin-top:4px;">' + topList + '</div>' : '') + '</div>' + (idx < b.stages.length ? arrow : '');
+        }).join('');
+        const champBox = '<div class="b-stage" style="border-color:#f5b942;"><h4>🏆 Champion</h4>' +
+          (b.champion ? '<div class="b-box" style="text-align:center;"><strong style="color:#f5b942;">[' + esc(b.champion.tag) + ']</strong><br/>' + esc(b.champion.name) + '<br/>' + b.champion.totalPoints + ' pts</div>' : '<div class="b-box" style="color:#94a3b8;">TBD (Finals)</div>') +
+        '</div>';
+        return '<div class="board" style="width:960px;"><div class="board-head"><h1>🏆 ' + esc(b.tournament.name) + ' — Stage Progression</h1><span class="live-pill"><span class="live-dot"></span>' + statusBadge + '</span></div><div class="bracket-flow">' + cols + champBox + '</div>' + hudFooter + '</div>';
+      }
 
       if (activeMode === 'match_result') {
         const lm = data.lastMatch;
@@ -551,8 +597,12 @@ function renderOverlayHtml() {
 
     async function load() {
       const url = stageFilter ? '/api/live?stageId=' + encodeURIComponent(stageFilter) : '/api/live';
-      const res = await fetch(url);
-      const data = await res.json();
+      const [liveRes, brRes] = await Promise.all([
+        fetch(url),
+        mode === 'bracket' ? fetch('/api/brackets') : Promise.resolve(null)
+      ]);
+      const data = await liveRes.json();
+      if (brRes) lastBracket = await brRes.json();
       render(data);
     }
 
@@ -695,12 +745,11 @@ function renderSpectatorHtml() {
       <div class="sub" id="subtitle">Live SSE + auto-refresh</div>
     </div>
     <div class="actions" id="links">
+      <a class="btn secondary" href="/brackets" target="_blank">Visual Bracket Diagram</a>
       <a class="btn secondary" href="/studio" target="_blank">OBS Studio Room</a>
       <a class="btn secondary" href="/casters" target="_blank">Caster Sheet</a>
       <a class="btn secondary" href="/overlay?mode=hud&bg=dark" target="_blank">OBS Auto HUD</a>
       <a class="btn secondary" href="/overlay?mode=match_result&bg=dark" target="_blank">WWCD Recap</a>
-      <a class="btn secondary" href="/overlay?mode=fraggers&bg=dark" target="_blank">OBS Fraggers</a>
-      <a class="btn secondary" href="/overlay?mode=podium&bg=dark" target="_blank">OBS Top 3 Podium</a>
     </div>
   </header>
   <div class="stage-tabs" id="stageTabs"></div>
@@ -825,10 +874,10 @@ function renderCastersHtml() {
         <div class="sub" id="casterSub">Live lobby readiness, countdowns, and storylines (zero credentials exposed)</div>
       </div>
       <div class="nav">
+        <a class="btn" href="/brackets">Visual Bracket Diagram</a>
         <a class="btn" href="/studio">OBS Studio Room</a>
         <a class="btn" href="/standings">Public Standings</a>
         <a class="btn" href="/overlay?mode=match_result&bg=dark" target="_blank">WWCD Recap</a>
-        <a class="btn" href="/overlay?mode=fraggers&bg=dark" target="_blank">OBS Fraggers</a>
       </div>
     </header>
     <div class="grid">
@@ -967,6 +1016,7 @@ function renderStudioHtml() {
         <div class="sub">Configure live overlays, preview in real time, and copy clean transparent Browser Source URLs for OBS Studio (1920×1080)</div>
       </div>
       <div class="nav">
+        <a class="nav-btn" href="/brackets" target="_blank">Visual Bracket Diagram</a>
         <a class="nav-btn" href="/standings" target="_blank">Public Standings</a>
         <a class="nav-btn" href="/casters" target="_blank">Caster Prep Sheet</a>
       </div>
@@ -977,6 +1027,7 @@ function renderStudioHtml() {
           <label for="modeSel">Overlay Scene Mode</label>
           <select id="modeSel">
             <option value="hud">Auto-Rotating Broadcast HUD</option>
+            <option value="bracket">Visual Bracket Tree</option>
             <option value="match_result">Latest Match WWCD Recap</option>
             <option value="leaderboard">Overall Standings Table</option>
             <option value="fraggers">Top Kill Leaders (Fraggers)</option>
@@ -1100,6 +1151,173 @@ function renderStudioHtml() {
 </html>`;
 }
 
+function renderBracketsHtml() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BGMI Tournament — Visual Bracket Progression Diagram</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --card: #151b2b;
+      --border: #273047;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #5865f2;
+      --gold: #f5b942;
+      --green: #22c55e;
+      --red: #ef4444;
+      --sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: var(--sans); background: radial-gradient(circle at top left, #1c2444, var(--bg) 58%); color: var(--text); min-height: 100vh; padding: 20px; }
+    .wrap { max-width: 1320px; margin: 0 auto; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; }
+    h1 { margin: 0; font-size: 1.45rem; }
+    .sub { color: var(--muted); font-size: 0.88rem; }
+    .nav { display: flex; gap: 8px; flex-wrap: wrap; }
+    a.btn { text-decoration: none; color: var(--text); background: var(--card); border: 1px solid var(--border); padding: 8px 12px; border-radius: 8px; font-weight: 700; font-size: 0.84rem; }
+    .tree-shell { position: relative; background: rgba(15, 20, 34, 0.72); border: 1px solid var(--border); border-radius: 16px; padding: 24px; overflow-x: auto; }
+    .tree-grid { position: relative; display: flex; align-items: flex-start; gap: 56px; min-width: max-content; z-index: 2; }
+    svg.connectors { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
+    .stage-col { width: 290px; background: var(--card); border: 2px solid var(--border); border-radius: 14px; overflow: hidden; }
+    .stage-col.active { border-color: var(--accent); box-shadow: 0 0 24px rgba(88, 101, 242, 0.25); }
+    .stage-col.completed { border-color: rgba(34, 197, 94, 0.65); }
+    .stage-head { padding: 12px 14px; background: #1a2236; border-bottom: 1px solid var(--border); }
+    .stage-head h2 { margin: 0; font-size: 0.98rem; }
+    .stage-meta { font-size: 0.76rem; color: var(--muted); margin-top: 3px; }
+    .stage-body { padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+    .lobby-card { background: #101522; border: 1px solid var(--border); border-radius: 10px; padding: 10px; cursor: pointer; transition: border-color 0.15s ease; }
+    .lobby-card:hover, .lobby-card.selected { border-color: var(--gold); }
+    .lobby-top { display: flex; justify-content: space-between; font-size: 0.84rem; font-weight: 700; margin-bottom: 6px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+    .chip { background: rgba(88, 101, 242, 0.2); border: 1px solid rgba(88, 101, 242, 0.45); border-radius: 5px; padding: 2px 6px; font-size: 0.72rem; font-weight: 700; }
+    .qual-box { background: #0e1320; border: 1px solid var(--border); border-radius: 10px; padding: 10px; font-size: 0.78rem; }
+    .qual-box h3 { margin: 0 0 6px; font-size: 0.75rem; color: var(--gold); text-transform: uppercase; letter-spacing: 0.04em; }
+    .q-row { display: flex; justify-content: space-between; padding: 3px 0; border-bottom: 1px solid rgba(255,255,255,0.05); }
+    .q-ok { color: #4ade80; }
+    .q-out { color: #f87171; }
+    .champ-card { width: 260px; background: linear-gradient(135deg, rgba(245, 185, 66, 0.2), rgba(21, 27, 43, 0.95)); border: 2px solid var(--gold); border-radius: 14px; padding: 20px 16px; text-align: center; }
+    .champ-card.pending { border-style: dashed; border-color: var(--border); background: var(--card); }
+    .inspector { margin-top: 18px; background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px; display: none; }
+    .inspector h3 { margin: 0 0 8px; font-size: 1rem; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1 id="brTitle">🏆 Visual Bracket Progression Diagram</h1>
+        <div class="sub" id="brSub">Click any lobby card to inspect full team slots &amp; live check-ins • Auto-updates via SSE</div>
+      </div>
+      <div class="nav">
+        <a class="btn" href="/standings">Public Standings</a>
+        <a class="btn" href="/casters">Caster Sheet</a>
+        <a class="btn" href="/studio">OBS Studio Room</a>
+      </div>
+    </header>
+    <div class="tree-shell" id="treeShell">
+      <svg class="connectors" id="connectorsSvg"></svg>
+      <div class="tree-grid" id="treeGrid">Loading diagram...</div>
+    </div>
+    <div class="inspector" id="inspector"></div>
+  </div>
+  <script>
+    let treeState = null;
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    function drawConnectors() {
+      const shell = document.getElementById('treeShell');
+      const svg = document.getElementById('connectorsSvg');
+      const cols = [...shell.querySelectorAll('[data-col-node]')];
+      svg.setAttribute('width', shell.scrollWidth);
+      svg.setAttribute('height', shell.scrollHeight);
+      if (cols.length < 2) { svg.innerHTML = ''; return; }
+      const shellRect = shell.getBoundingClientRect();
+      const paths = [];
+      for (let i = 0; i < cols.length - 1; i += 1) {
+        const a = cols[i].getBoundingClientRect();
+        const b = cols[i + 1].getBoundingClientRect();
+        const x1 = a.right - shellRect.left + shell.scrollLeft;
+        const y1 = a.top - shellRect.top + Math.min(120, a.height / 2);
+        const x2 = b.left - shellRect.left + shell.scrollLeft;
+        const y2 = b.top - shellRect.top + Math.min(120, b.height / 2);
+        const cx1 = x1 + (x2 - x1) * 0.5;
+        const cx2 = x2 - (x2 - x1) * 0.5;
+        const ok = cols[i].dataset.completed === '1';
+        const color = ok ? '#22c55e' : '#5865f2';
+        paths.push('<path d="M ' + x1 + ' ' + y1 + ' C ' + cx1 + ' ' + y1 + ', ' + cx2 + ' ' + y2 + ', ' + x2 + ' ' + y2 + '" fill="none" stroke="' + color + '" stroke-width="3" stroke-dasharray="' + (ok ? '0' : '6 5') + '"/>');
+      }
+      svg.innerHTML = paths.join('');
+    }
+    function showLobby(stageIdx, lobbyIdx) {
+      const s = treeState?.stages?.[stageIdx];
+      const l = s?.lobbies?.[lobbyIdx];
+      const panel = document.getElementById('inspector');
+      if (!l) { panel.style.display = 'none'; return; }
+      panel.style.display = 'block';
+      panel.innerHTML = '<h3>Round ' + s.roundNumber + ': ' + esc(s.name) + ' — Lobby ' + esc(l.lobbyName) + ' (' + l.matchCount + ' match(es), ' + l.checkedInCount + '/' + (l.totalSlots || 0) + ' check-ins)</h3>' +
+        '<div class="chips">' + (l.teams.length ? l.teams.map(t => '<span class="chip">#' + t.slot + ' [' + esc(t.tag) + '] ' + esc(t.name) + ' ' + (t.checkedIn ? '✅' : '⏳') + '</span>').join('') : '<span style="color:#94a3b8;">No teams slotted yet.</span>') + '</div>';
+    }
+    function renderTree() {
+      const grid = document.getElementById('treeGrid');
+      if (!treeState?.tournament || !treeState.stages?.length) {
+        document.getElementById('brTitle').textContent = '🏆 Visual Bracket Diagram';
+        grid.innerHTML = '<div style="color:#94a3b8;padding:12px;">No active tournament stages yet. Create an event in Discord to generate the bracket tree.</div>';
+        document.getElementById('connectorsSvg').innerHTML = '';
+        return;
+      }
+      document.getElementById('brTitle').textContent = '🏆 ' + treeState.tournament.name + ' — Visual Bracket Diagram';
+      const stageHtml = treeState.stages.map((s, sIdx) => {
+        const cls = s.status === 'ACTIVE' ? 'active' : s.status === 'COMPLETED' ? 'completed' : '';
+        const lobbiesHtml = s.lobbies.length
+          ? s.lobbies.map((l, lIdx) => '<div class="lobby-card" data-s="' + sIdx + '" data-l="' + lIdx + '"><div class="lobby-top"><span>Lobby ' + esc(l.lobbyName) + ' (' + l.matchCount + 'M)</span><span style="color:#94a3b8;">' + l.checkedInCount + '/' + (l.totalSlots || 0) + ' ✅</span></div><div class="chips">' + l.teams.slice(0, 8).map(t => '<span class="chip">[' + esc(t.tag) + ']</span>').join('') + (l.teams.length > 8 ? '<span class="chip">+' + (l.teams.length - 8) + '</span>' : '') + '</div></div>').join('')
+          : '<div class="lobby-card" style="cursor:default;color:#94a3b8;">Matches not generated yet</div>';
+
+        const listRows = s.qualifications.length ? s.qualifications.slice(0, 8) : s.topStandings.slice(0, 8);
+        const qualHtml = listRows.length
+          ? '<div class="qual-box"><h3>' + (s.qualifications.length ? 'Qualification Cutoff' : 'Top Standings') + (s.topN ? ' (Top ' + s.topN + ')' : '') + '</h3>' +
+            listRows.map((r, i) => '<div class="q-row"><span class="' + (r.status === 'QUALIFIED' ? 'q-ok' : r.status === 'ELIMINATED' ? 'q-out' : '') + '">#' + (r.position || r.rank || (i + 1)) + ' [' + esc(r.tag) + ']</span><span>' + r.totalPoints + ' pts</span></div>').join('') +
+            '</div>'
+          : '';
+        return '<div class="stage-col ' + cls + '" data-col-node="1" data-completed="' + (s.qualifiedCount > 0 ? '1' : '0') + '"><div class="stage-head"><h2>Round ' + s.roundNumber + ': ' + esc(s.name) + '</h2><div class="stage-meta">' + esc(s.status) + ' • ' + s.lobbies.length + ' lobby group(s)</div></div><div class="stage-body">' + lobbiesHtml + qualHtml + '</div></div>';
+      }).join('');
+
+      const c = treeState.champion;
+      const champHtml = '<div class="champ-card ' + (c ? '' : 'pending') + '" data-col-node="1"><div style="color:#f5b942;font-weight:800;font-size:0.85rem;text-transform:uppercase;">🏆 Champion</div>' +
+        (c ? '<h2 style="margin:10px 0 4px;">[' + esc(c.tag) + '] ' + esc(c.name) + '</h2><div style="color:#f5b942;font-weight:800;font-size:1.15rem;">' + c.totalPoints + ' pts • ' + c.kills + ' kills</div>' : '<div style="margin-top:10px;color:#94a3b8;font-size:0.88rem;">Crown awarded after Finals</div>') +
+        '</div>';
+
+      grid.innerHTML = stageHtml + champHtml;
+      grid.querySelectorAll('.lobby-card[data-s]').forEach(el => {
+        el.addEventListener('click', () => {
+          grid.querySelectorAll('.lobby-card').forEach(x => x.classList.remove('selected'));
+          el.classList.add('selected');
+          showLobby(Number(el.dataset.s), Number(el.dataset.l));
+        });
+      });
+      requestAnimationFrame(drawConnectors);
+    }
+    async function loadTree() {
+      const res = await fetch('/api/brackets');
+      treeState = await res.json();
+      renderTree();
+    }
+    window.addEventListener('resize', drawConnectors);
+    loadTree().catch(() => {});
+    if (window.EventSource) {
+      const es = new EventSource('/api/stream');
+      es.onmessage = () => loadTree().catch(() => {});
+    }
+    setInterval(() => loadTree().catch(() => {}), 20000);
+  </script>
+</body>
+</html>`;
+}
+
 /**
  * Register live stream / OBS overlay / SSE / public spectator routes on Express app.
  */
@@ -1113,6 +1331,17 @@ export function registerBroadcastRoutes(app) {
     } catch (error) {
       console.error('Live API error:', error);
       res.status(500).json({ ok: false, error: 'Could not load live data' });
+    }
+  });
+
+  app.get('/api/brackets', async (req, res) => {
+    try {
+      const guildId = req.query.guildId ? String(req.query.guildId) : config.guildId;
+      const data = await fetchBracketTreeData(guildId, { includeDraft: false });
+      res.json(data);
+    } catch (error) {
+      console.error('Brackets API error:', error);
+      res.status(500).json({ ok: false, error: 'Could not load bracket tree' });
     }
   });
 
@@ -1150,5 +1379,9 @@ export function registerBroadcastRoutes(app) {
 
   app.get('/studio', (_req, res) => {
     res.type('html').send(renderStudioHtml());
+  });
+
+  app.get('/brackets', (_req, res) => {
+    res.type('html').send(renderBracketsHtml());
   });
 }
