@@ -176,7 +176,7 @@ test('getGuildSettings uses the passed transaction client directly', async () =>
   assert.equal(s.autoThreads, true);
 });
 
-test('broadcast web routes serve valid HTML and inline scripts on /overlay, /standings, and /casters', async () => {
+test('broadcast web routes serve valid HTML and inline scripts on /overlay, /standings, /casters, and /studio', async () => {
   const app = express();
   registerBroadcastRoutes(app);
 
@@ -186,7 +186,7 @@ test('broadcast web routes serve valid HTML and inline scripts on /overlay, /sta
 
   try {
     const { port } = server.address();
-    for (const route of ['/overlay', '/standings', '/casters']) {
+    for (const route of ['/overlay', '/standings', '/casters', '/studio']) {
       const res = await fetch(`http://127.0.0.1:${port}${route}`);
       assert.equal(res.status, 200);
       const html = await res.text();
@@ -194,6 +194,11 @@ test('broadcast web routes serve valid HTML and inline scripts on /overlay, /sta
       const match = html.match(/<script>([\s\S]*?)<\/script>/);
       assert.ok(match, `Missing inline script on ${route}`);
       assert.doesNotThrow(() => new Function(match[1]), `Invalid JS syntax in ${route}`);
+      if (route === '/overlay') {
+        assert.equal(html.includes('match_result'), true);
+        assert.equal(html.includes("mode === 'hud'"), true);
+        assert.equal(html.includes('cutline-row'), true);
+      }
     }
   } finally {
     await new Promise(resolve => server.close(resolve));

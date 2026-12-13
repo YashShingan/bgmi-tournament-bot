@@ -38,13 +38,14 @@ export async function buildLiveBroadcastPayload(guildId = config.guildId, stageI
       streamUrl: settings.streamUrl || '',
       timezone: settings.timezone,
       standings: [],
+      lastMatch: null,
       lobbies: [],
       updatedAt: new Date().toISOString()
     };
   }
 
   const stages = await q(
-    `SELECT id, round_number, name, status
+    `SELECT id, round_number, name, status, qualification_rule
      FROM stages
      WHERE tournament_id = $1
      ORDER BY round_number`,
@@ -67,6 +68,31 @@ export async function buildLiveBroadcastPayload(guildId = config.guildId, stageI
          WHERE stage_id = $1 AND status = 'PUBLISHED'
          ORDER BY day_date, match_number, lobby_name`,
         [stage.id]
+      )
+    : [];
+
+  const lastMatchRow = stage
+    ? await one(
+        `SELECT m.id, m.match_number, m.lobby_name, m.scheduled_at, m.notes,
+                MAX(r.published_at) AS result_published_at
+         FROM matches m
+         JOIN results r ON r.match_id = m.id AND r.status = 'PUBLISHED'
+         WHERE m.stage_id = $1 AND m.status = 'PUBLISHED'
+         GROUP BY m.id, m.match_number, m.lobby_name, m.scheduled_at, m.notes
+         ORDER BY MAX(r.published_at) DESC NULLS LAST, m.day_date DESC, m.match_number DESC
+         LIMIT 1`,
+        [stage.id]
+      )
+    : null;
+
+  const lastMatchResults = lastMatchRow
+    ? await q(
+        `SELECT r.rank, r.kills, r.placement_points, r.kill_points, r.total_points, t.tag, t.name
+         FROM results r
+         JOIN teams t ON t.id = r.team_id
+         WHERE r.match_id = $1 AND r.status = 'PUBLISHED'
+         ORDER BY r.rank ASC`,
+        [lastMatchRow.id]
       )
     : [];
 
@@ -107,7 +133,8 @@ export async function buildLiveBroadcastPayload(guildId = config.guildId, stageI
           id: stage.id,
           name: stage.name,
           roundNumber: stage.round_number,
-          status: stage.status
+          status: stage.status,
+          qualificationTopN: Number(stage.qualification_rule?.topN) || null
         }
       : null,
     stages: stages.map(s => ({
@@ -129,6 +156,24 @@ export async function buildLiveBroadcastPayload(guildId = config.guildId, stageI
       kills: r.total_kills || 0,
       totalPoints: r.cumulative_points || 0
     })),
+    lastMatch: lastMatchRow
+      ? {
+          matchNumber: lastMatchRow.match_number,
+          lobbyName: lastMatchRow.lobby_name,
+          whenText: formatWhen(lastMatchRow.scheduled_at, settings.timezone),
+          notes: lastMatchRow.notes || '',
+          publishedAt: lastMatchRow.result_published_at,
+          results: lastMatchResults.map(r => ({
+            rank: r.rank,
+            tag: r.tag,
+            name: r.name,
+            kills: r.kills,
+            placementPoints: r.placement_points,
+            killPoints: r.kill_points,
+            totalPoints: r.total_points
+          }))
+        }
+      : null,
     lobbies: matches.map(m => ({
       matchNumber: m.match_number,
       lobbyName: m.lobby_name,
@@ -179,6 +224,7 @@ function renderOverlayHtml() {
       background: var(--glass);
       backdrop-filter: blur(12px);
       border: 1px solid var(--border);
+      border-top: 3px solid var(--accent);
       border-radius: 14px;
       overflow: hidden;
       box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
@@ -190,7 +236,7 @@ function renderOverlayHtml() {
     }
     .board-head {
       padding: 14px 18px;
-      background: linear-gradient(90deg, rgba(88, 101, 242, 0.35), rgba(245, 185, 66, 0.18));
+      background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 32%, transparent), rgba(245, 185, 66, 0.16));
       border-bottom: 1px solid var(--border);
       display: flex;
       justify-content: space-between;
@@ -236,8 +282,8 @@ function renderOverlayHtml() {
       display: inline-block;
       padding: 2px 7px;
       border-radius: 5px;
-      background: rgba(88, 101, 242, 0.28);
-      border: 1px solid rgba(88, 101, 242, 0.5);
+      background: color-mix(in srgb, var(--accent) 26%, transparent);
+      border: 1px solid color-mix(in srgb, var(--accent) 60%, transparent);
       font-weight: 800;
       font-size: 0.76rem;
       margin-right: 6px;
@@ -296,6 +342,41 @@ function renderOverlayHtml() {
     .podium-card.p1 { border-color: rgba(255, 215, 0, 0.7); background: rgba(255, 215, 0, 0.1); }
     .podium-card h3 { margin: 6px 0 4px; font-size: 1rem; }
     .podium-card .big { font-size: 1.35rem; font-weight: 900; color: var(--gold); }
+    .wwcd-hero {
+      margin: 14px 16px 8px;
+      padding: 14px 16px;
+      border-radius: 12px;
+      background: linear-gradient(120deg, rgba(245, 185, 66, 0.22), rgba(88, 101, 242, 0.16));
+      border: 1px solid rgba(245, 185, 66, 0.55);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    .wwcd-badge { font-size: 0.72rem; font-weight: 900; letter-spacing: 0.08em; color: var(--gold); text-transform: uppercase; }
+    .wwcd-name { font-size: 1.25rem; font-weight: 900; margin-top: 2px; }
+    .wwcd-score { text-align: right; }
+    .wwcd-score .big { font-size: 1.45rem; font-weight: 900; color: var(--gold); }
+    tr.cutline-row td {
+      padding: 4px 12px;
+      font-size: 0.72rem;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #4ade80;
+      border-top: 2px dashed rgba(74, 222, 128, 0.75);
+      border-bottom: 1px solid rgba(74, 222, 128, 0.25);
+      background: rgba(34, 197, 94, 0.08);
+      text-align: center;
+    }
+    .hud-foot {
+      padding: 6px 16px;
+      font-size: 0.72rem;
+      color: var(--muted);
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      display: flex;
+      justify-content: space-between;
+    }
   </style>
 </head>
 <body>
@@ -305,9 +386,15 @@ function renderOverlayHtml() {
     const mode = params.get('mode') || 'leaderboard';
     const limit = Math.max(4, Math.min(25, Number(params.get('limit')) || 16));
     const refreshSec = Math.max(2, Math.min(60, Number(params.get('refresh')) || 10));
+    const cycleSec = Math.max(4, Math.min(60, Number(params.get('cycle')) || 12));
     const matchFilter = Number(params.get('match')) || 1;
     const lobbyFilter = (params.get('lobby') || '').toUpperCase();
     const stageFilter = params.get('stageId') || '';
+    const cutlineOverride = Number(params.get('cutline')) || 0;
+    const accentParam = (params.get('accent') || '').replace(/^#/, '');
+    if (/^[0-9a-f]{6}$/i.test(accentParam)) {
+      document.documentElement.style.setProperty('--accent', '#' + accentParam);
+    }
     if (params.get('bg') === 'dark') document.body.classList.add('preview');
 
     function esc(s) {
@@ -328,16 +415,17 @@ function renderOverlayHtml() {
     }
 
     let lastData = null;
+    let hudIndex = 0;
 
-    function render(data) {
-      lastData = data;
-      const root = document.getElementById('root');
+    function getHudScenes(data) {
+      const scenes = ['leaderboard'];
+      if (data?.lastMatch?.results?.length) scenes.push('match_result');
+      scenes.push('fraggers');
+      if (data?.lobbies?.length) scenes.push('lobby');
+      return scenes;
+    }
 
-      if (!data.tournament) {
-        root.innerHTML = '<div class="board"><div class="board-head"><h1>BGMI Live Broadcast</h1><span class="live-pill"><span class="live-dot"></span>STANDBY</span></div><div style="padding:18px;color:#94a3b8;">Waiting for tournament...</div></div>';
-        return;
-      }
-
+    function renderScene(data, activeMode, hudMeta) {
       const statusBadge = data.completed ? 'FINAL' : 'LIVE';
       let lobbyTeamTags = null;
       if (lobbyFilter) {
@@ -350,37 +438,52 @@ function renderOverlayHtml() {
         ? data.standings.filter(r => lobbyTeamTags.has(r.tag.toUpperCase()))
         : data.standings;
       const lobbyTitleSuffix = lobbyFilter ? ' • Lobby ' + esc(lobbyFilter) : '';
+      const hudFooter = hudMeta
+        ? '<div class="hud-foot"><span>HUD • ' + esc(hudMeta.label) + '</span><span>Scene ' + (hudMeta.index + 1) + '/' + hudMeta.total + '</span></div>'
+        : '';
 
-      if (mode === 'podium') {
-        const medals = ['🥇 #1', '🥈 #2', '🥉 #3'];
-        const top3 = filteredStandings.slice(0, 3);
-        root.innerHTML = '<div class="board"><div class="board-head"><h1>🏆 ' + esc(data.tournament.name) + lobbyTitleSuffix + ' — Top 3</h1><span class="live-pill"><span class="live-dot"></span>' + statusBadge + '</span></div><div class="podium-grid">' +
-          top3.map((r, i) => '<div class="podium-card p' + (i + 1) + '"><div>' + medals[i] + '</div><h3>[' + esc(r.tag) + '] ' + esc(r.name) + '</h3><div class="big">' + r.totalPoints + ' pts</div><div style="font-size:0.78rem;color:#94a3b8;">🍗 ' + r.wwcd + ' • ' + r.kills + ' kills</div></div>').join('') +
-        '</div></div>';
-        return;
+      if (activeMode === 'match_result') {
+        const lm = data.lastMatch;
+        if (!lm || !lm.results?.length) {
+          return '<div class="board"><div class="board-head"><h1>' + esc(data.tournament.name) + ' — Latest Match</h1><span class="live-pill"><span class="live-dot"></span>' + statusBadge + '</span></div><div style="padding:18px;color:#94a3b8;">Waiting for published match results...</div>' + hudFooter + '</div>';
+        }
+        const winner = lm.results[0];
+        const rows = lm.results.slice(0, Math.min(limit, 10));
+        return '<div class="board">' +
+          '<div class="board-head"><h1>🍗 Match ' + lm.matchNumber + ' • Lobby ' + esc(lm.lobbyName) + (lm.notes ? ' • ' + esc(lm.notes) : '') + '</h1><span class="live-pill"><span class="live-dot"></span>WWCD RECAP</span></div>' +
+          '<div class="wwcd-hero"><div><div class="wwcd-badge">🍗 Winner Winner Chicken Dinner</div><div class="wwcd-name"><span class="tag">' + esc(winner.tag) + '</span>' + esc(winner.name) + '</div></div><div class="wwcd-score"><div class="big">' + winner.totalPoints + ' pts</div><div style="font-size:0.78rem;color:#cbd5e1;">' + winner.kills + ' kills • ' + winner.placementPoints + ' place</div></div></div>' +
+          '<table><thead><tr><th>#</th><th>Team</th><th class="num">Place</th><th class="num">Kills</th><th class="num">Total</th></tr></thead><tbody>' +
+          rows.map(r => '<tr class="top-' + r.rank + '"><td>' + r.rank + '</td><td><span class="tag">' + esc(r.tag) + '</span>' + esc(r.name) + '</td><td class="num">' + r.placementPoints + '</td><td class="num">' + r.kills + '</td><td class="pts">' + r.totalPoints + '</td></tr>').join('') +
+          '</tbody></table>' + hudFooter + '</div>';
       }
 
-      if (mode === 'fraggers') {
+      if (activeMode === 'podium') {
+        const medals = ['🥇 #1', '🥈 #2', '🥉 #3'];
+        const top3 = filteredStandings.slice(0, 3);
+        return '<div class="board"><div class="board-head"><h1>🏆 ' + esc(data.tournament.name) + lobbyTitleSuffix + ' — Top 3</h1><span class="live-pill"><span class="live-dot"></span>' + statusBadge + '</span></div><div class="podium-grid">' +
+          top3.map((r, i) => '<div class="podium-card p' + (i + 1) + '"><div>' + medals[i] + '</div><h3>[' + esc(r.tag) + '] ' + esc(r.name) + '</h3><div class="big">' + r.totalPoints + ' pts</div><div style="font-size:0.78rem;color:#94a3b8;">🍗 ' + r.wwcd + ' • ' + r.kills + ' kills</div></div>').join('') +
+        '</div>' + hudFooter + '</div>';
+      }
+
+      if (activeMode === 'fraggers') {
         const fraggers = [...filteredStandings]
           .sort((a, b) => b.kills - a.kills || b.wwcd - a.wwcd || b.totalPoints - a.totalPoints)
           .slice(0, Math.min(limit, 12));
-        root.innerHTML = '<div class="board">' +
+        return '<div class="board">' +
           '<div class="board-head"><div><h1>🔥 Kill Leaders — ' + esc(data.stage?.name || data.tournament.name) + lobbyTitleSuffix + '</h1></div><span class="live-pill"><span class="live-dot"></span>' + statusBadge + '</span></div>' +
           '<table><thead><tr><th>#</th><th>Team</th><th class="num">M</th><th class="num">🍗</th><th class="num">Kills</th><th class="num">Total Pts</th></tr></thead><tbody>' +
           fraggers.map((r, idx) => '<tr class="top-' + (idx + 1) + '"><td>' + (idx + 1) + '</td><td><span class="tag">' + esc(r.tag) + '</span>' + esc(r.name) + '</td><td class="num">' + r.matchesPlayed + '</td><td class="num">' + r.wwcd + '</td><td class="pts">' + r.kills + '</td><td class="num">' + r.totalPoints + '</td></tr>').join('') +
-          '</tbody></table></div>';
-        return;
+          '</tbody></table>' + hudFooter + '</div>';
       }
 
-      if (mode === 'ticker') {
+      if (activeMode === 'ticker') {
         const items = filteredStandings.slice(0, 12).map(r =>
           '<span style="margin-right:28px;"><strong>#' + r.rank + ' [' + esc(r.tag) + ']</strong> ' + esc(r.name) + ' — <span style="color:#f5b942;font-weight:700;">' + r.totalPoints + ' pts</span> (🍗' + r.wwcd + ' • ' + r.kills + ' kills)</span>'
         ).join('');
-        root.innerHTML = '<div class="ticker-bar"><span class="ticker-label">' + esc(data.stage?.name || data.tournament.name) + lobbyTitleSuffix + '</span><div class="ticker-track"><div class="ticker-items">' + items + items + '</div></div></div>';
-        return;
+        return '<div class="ticker-bar"><span class="ticker-label">' + esc(data.stage?.name || data.tournament.name) + lobbyTitleSuffix + '</span><div class="ticker-track"><div class="ticker-items">' + items + items + '</div></div></div>';
       }
 
-      if (mode === 'lobby') {
+      if (activeMode === 'lobby') {
         const lobby = lobbyFilter
           ? data.lobbies.find(l => l.matchNumber === matchFilter && l.lobbyName.toUpperCase() === lobbyFilter)
             || data.lobbies.find(l => l.lobbyName.toUpperCase() === lobbyFilter)
@@ -389,23 +492,61 @@ function renderOverlayHtml() {
           const emptyMsg = lobbyFilter
             ? 'No published matches for Lobby ' + esc(lobbyFilter) + ' yet.'
             : 'No published lobbies yet.';
-          root.innerHTML = '<div class="board"><div class="board-head"><h1>' + esc(data.tournament.name) + '</h1></div><div style="padding:18px;color:#94a3b8;">' + emptyMsg + '</div></div>';
-          return;
+          return '<div class="board"><div class="board-head"><h1>' + esc(data.tournament.name) + '</h1></div><div style="padding:18px;color:#94a3b8;">' + emptyMsg + '</div>' + hudFooter + '</div>';
         }
         const readyCount = lobby.teams.filter(t => t.checkedIn).length;
         const timerText = formatCountdown(lobby.scheduledAt);
-        root.innerHTML = '<div class="board"><div class="board-head"><h1>M' + lobby.matchNumber + ' • Lobby ' + esc(lobby.lobbyName) + (lobby.notes ? ' • ' + esc(lobby.notes) : '') + ' (' + readyCount + '/' + lobby.teams.length + ' ready)</h1><span class="live-pill"><span class="live-dot"></span>' + esc(timerText || statusBadge) + '</span></div><div class="lobby-grid">' +
+        return '<div class="board"><div class="board-head"><h1>M' + lobby.matchNumber + ' • Lobby ' + esc(lobby.lobbyName) + (lobby.notes ? ' • ' + esc(lobby.notes) : '') + ' (' + readyCount + '/' + lobby.teams.length + ' ready)</h1><span class="live-pill"><span class="live-dot"></span>' + esc(timerText || statusBadge) + '</span></div><div class="lobby-grid">' +
           lobby.teams.map(t => '<div class="slot-chip"><span><strong>#' + t.slot + '</strong> <span class="tag">' + esc(t.tag) + '</span>' + esc(t.name) + '</span><span>' + (t.checkedIn ? '✅' : '⏳') + '</span></div>').join('') +
-        '</div></div>';
+        '</div>' + hudFooter + '</div>';
+      }
+
+      const cutline = cutlineOverride || data.stage?.qualificationTopN || 0;
+      const rows = filteredStandings.slice(0, limit);
+      const tbody = rows.map((r, i) => {
+        const displayRank = lobbyFilter ? (i + 1) : r.rank;
+        const rowHtml = '<tr class="top-' + displayRank + '"><td>' + displayRank + '</td><td><span class="tag">' + esc(r.tag) + '</span>' + esc(r.name) + '</td><td class="num">' + r.matchesPlayed + '</td><td class="num">' + r.wwcd + '</td><td class="num">' + r.placementPoints + '</td><td class="num">' + r.kills + '</td><td class="pts">' + r.totalPoints + '</td></tr>';
+        if (cutline > 0 && displayRank === cutline && i < rows.length - 1) {
+          return rowHtml + '<tr class="cutline-row"><td colspan="7">▲ Top ' + cutline + ' Qualification Cutline ▲</td></tr>';
+        }
+        return rowHtml;
+      }).join('');
+
+      return '<div class="board">' +
+        '<div class="board-head"><div><h1>' + esc(data.tournament.name) + ' — ' + esc(data.stage?.name || '') + lobbyTitleSuffix + '</h1></div><span class="live-pill"><span class="live-dot"></span>' + statusBadge + '</span></div>' +
+        '<table><thead><tr><th>#</th><th>Team</th><th class="num">M</th><th class="num">🍗</th><th class="num">Place</th><th class="num">Kills</th><th class="num">Total</th></tr></thead><tbody>' +
+        tbody +
+        '</tbody></table>' + hudFooter + '</div>';
+    }
+
+    function render(data) {
+      lastData = data;
+      const root = document.getElementById('root');
+
+      if (!data.tournament) {
+        root.innerHTML = '<div class="board"><div class="board-head"><h1>BGMI Live Broadcast</h1><span class="live-pill"><span class="live-dot"></span>STANDBY</span></div><div style="padding:18px;color:#94a3b8;">Waiting for tournament...</div></div>';
         return;
       }
 
-      const rows = filteredStandings.slice(0, limit);
-      root.innerHTML = '<div class="board">' +
-        '<div class="board-head"><div><h1>' + esc(data.tournament.name) + ' — ' + esc(data.stage?.name || '') + lobbyTitleSuffix + '</h1></div><span class="live-pill"><span class="live-dot"></span>' + statusBadge + '</span></div>' +
-        '<table><thead><tr><th>#</th><th>Team</th><th class="num">M</th><th class="num">🍗</th><th class="num">Place</th><th class="num">Kills</th><th class="num">Total</th></tr></thead><tbody>' +
-        rows.map(r => '<tr class="top-' + r.rank + '"><td>' + r.rank + '</td><td><span class="tag">' + esc(r.tag) + '</span>' + esc(r.name) + '</td><td class="num">' + r.matchesPlayed + '</td><td class="num">' + r.wwcd + '</td><td class="num">' + r.placementPoints + '</td><td class="num">' + r.kills + '</td><td class="pts">' + r.totalPoints + '</td></tr>').join('') +
-        '</tbody></table></div>';
+      if (mode === 'hud') {
+        const scenes = getHudScenes(data);
+        const idx = hudIndex % scenes.length;
+        const labels = {
+          leaderboard: 'Overall Standings',
+          match_result: 'Latest WWCD Recap',
+          fraggers: 'Kill Leaders',
+          lobby: 'Next Match Check-In'
+        };
+        const activeMode = scenes[idx];
+        root.innerHTML = renderScene(data, activeMode, {
+          index: idx,
+          total: scenes.length,
+          label: labels[activeMode] || activeMode
+        });
+        return;
+      }
+
+      root.innerHTML = renderScene(data, mode, null);
     }
 
     async function load() {
@@ -420,7 +561,13 @@ function renderOverlayHtml() {
       const es = new EventSource('/api/stream');
       es.onmessage = () => load().catch(() => {});
     }
-    if (mode === 'lobby') {
+    if (mode === 'hud') {
+      setInterval(() => {
+        hudIndex += 1;
+        if (lastData) render(lastData);
+      }, cycleSec * 1000);
+    }
+    if (mode === 'lobby' || mode === 'hud') {
       setInterval(() => { if (lastData) render(lastData); }, 1000);
     }
     setInterval(() => load().catch(() => {}), refreshSec * 1000);
@@ -548,10 +695,11 @@ function renderSpectatorHtml() {
       <div class="sub" id="subtitle">Live SSE + auto-refresh</div>
     </div>
     <div class="actions" id="links">
+      <a class="btn secondary" href="/studio" target="_blank">OBS Studio Room</a>
       <a class="btn secondary" href="/casters" target="_blank">Caster Sheet</a>
-      <a class="btn secondary" href="/overlay?bg=dark" target="_blank">OBS Leaderboard</a>
+      <a class="btn secondary" href="/overlay?mode=hud&bg=dark" target="_blank">OBS Auto HUD</a>
+      <a class="btn secondary" href="/overlay?mode=match_result&bg=dark" target="_blank">WWCD Recap</a>
       <a class="btn secondary" href="/overlay?mode=fraggers&bg=dark" target="_blank">OBS Fraggers</a>
-      <a class="btn secondary" href="/overlay?mode=ticker&bg=dark" target="_blank">OBS Ticker</a>
       <a class="btn secondary" href="/overlay?mode=podium&bg=dark" target="_blank">OBS Top 3 Podium</a>
     </div>
   </header>
@@ -677,9 +825,10 @@ function renderCastersHtml() {
         <div class="sub" id="casterSub">Live lobby readiness, countdowns, and storylines (zero credentials exposed)</div>
       </div>
       <div class="nav">
+        <a class="btn" href="/studio">OBS Studio Room</a>
         <a class="btn" href="/standings">Public Standings</a>
+        <a class="btn" href="/overlay?mode=match_result&bg=dark" target="_blank">WWCD Recap</a>
         <a class="btn" href="/overlay?mode=fraggers&bg=dark" target="_blank">OBS Fraggers</a>
-        <a class="btn" href="/overlay?mode=podium&bg=dark" target="_blank">OBS Podium</a>
       </div>
     </header>
     <div class="grid">
@@ -768,6 +917,189 @@ function renderCastersHtml() {
 </html>`;
 }
 
+function renderStudioHtml() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OBS Studio Control Room — BGMI Live Broadcast</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --card: #151b2b;
+      --border: #273047;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #5865f2;
+      --gold: #f5b942;
+      --sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: var(--sans); background: radial-gradient(circle at top left, #1c2444, var(--bg) 55%); color: var(--text); min-height: 100vh; padding: 20px; }
+    .wrap { max-width: 1240px; margin: 0 auto; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; }
+    h1 { margin: 0; font-size: 1.4rem; }
+    .sub { color: var(--muted); font-size: 0.88rem; }
+    .nav { display: flex; gap: 8px; flex-wrap: wrap; }
+    a.nav-btn { text-decoration: none; color: var(--text); background: var(--card); border: 1px solid var(--border); padding: 8px 12px; border-radius: 8px; font-weight: 700; font-size: 0.84rem; }
+    .grid { display: grid; grid-template-columns: 360px 1fr; gap: 18px; align-items: start; }
+    @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
+    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px; }
+    .field { margin-bottom: 12px; }
+    label { display: block; font-size: 0.78rem; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 5px; }
+    select, input { width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border); background: #0f1422; color: var(--text); font-size: 0.9rem; }
+    .presets { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+    .swatch { width: 26px; height: 26px; border-radius: 6px; border: 2px solid transparent; cursor: pointer; }
+    .swatch.active { border-color: #fff; }
+    .url-box { background: #0b0f19; border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-family: ui-monospace, Consolas, monospace; font-size: 0.78rem; word-break: break-all; margin-bottom: 10px; color: #cbd5e1; }
+    .btn-row { display: flex; gap: 8px; }
+    button.primary { flex: 1; padding: 10px 12px; border-radius: 8px; border: 0; background: var(--accent); color: #fff; font-weight: 800; cursor: pointer; }
+    button.secondary { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: #1a2235; color: var(--text); font-weight: 700; cursor: pointer; }
+    iframe { width: 100%; height: 560px; border: 1px solid var(--border); border-radius: 14px; background: #0b0e16; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>🎬 OBS Broadcast Studio Room</h1>
+        <div class="sub">Configure live overlays, preview in real time, and copy clean transparent Browser Source URLs for OBS Studio (1920×1080)</div>
+      </div>
+      <div class="nav">
+        <a class="nav-btn" href="/standings" target="_blank">Public Standings</a>
+        <a class="nav-btn" href="/casters" target="_blank">Caster Prep Sheet</a>
+      </div>
+    </header>
+    <div class="grid">
+      <div class="panel">
+        <div class="field">
+          <label for="modeSel">Overlay Scene Mode</label>
+          <select id="modeSel">
+            <option value="hud">Auto-Rotating Broadcast HUD</option>
+            <option value="match_result">Latest Match WWCD Recap</option>
+            <option value="leaderboard">Overall Standings Table</option>
+            <option value="fraggers">Top Kill Leaders (Fraggers)</option>
+            <option value="podium">Top 3 Champions Podium</option>
+            <option value="lobby">Lobby Check-In &amp; Countdown</option>
+            <option value="ticker">Bottom Live Ticker Bar</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="lobbyIn">Lobby Filter (Optional, e.g. A, B)</label>
+          <input id="lobbyIn" type="text" placeholder="Leave blank for all lobbies" maxlength="8" />
+        </div>
+        <div class="field">
+          <label for="matchIn">Match # (for Lobby mode)</label>
+          <input id="matchIn" type="number" min="1" max="50" value="1" />
+        </div>
+        <div class="field">
+          <label for="cutlineIn">Qualification Cutline (Top N, 0 = auto)</label>
+          <input id="cutlineIn" type="number" min="0" max="50" value="0" />
+        </div>
+        <div class="field">
+          <label for="limitIn">Max Teams Shown (4–25)</label>
+          <input id="limitIn" type="number" min="4" max="25" value="16" />
+        </div>
+        <div class="field">
+          <label for="cycleIn">HUD Rotation Seconds</label>
+          <input id="cycleIn" type="number" min="4" max="60" value="12" />
+        </div>
+        <div class="field">
+          <label for="accentIn">Brand Accent Color (Hex)</label>
+          <input id="accentIn" type="text" value="5865f2" maxlength="7" />
+          <div class="presets">
+            <span class="swatch active" data-color="5865f2" style="background:#5865f2" title="Discord Blurple"></span>
+            <span class="swatch" data-color="ff4655" style="background:#ff4655" title="Esports Red"></span>
+            <span class="swatch" data-color="f5b942" style="background:#f5b942" title="Championship Gold"></span>
+            <span class="swatch" data-color="22c55e" style="background:#22c55e" title="Emerald"></span>
+            <span class="swatch" data-color="06b6d4" style="background:#06b6d4" title="Cyan"></span>
+          </div>
+        </div>
+        <label>Transparent OBS Browser Source URL</label>
+        <div class="url-box" id="obsUrl"></div>
+        <div class="btn-row">
+          <button class="primary" id="copyBtn" type="button">Copy OBS URL</button>
+          <button class="secondary" id="openBtn" type="button">Open Tab</button>
+        </div>
+      </div>
+      <div>
+        <iframe id="previewFrame" title="OBS Overlay Preview"></iframe>
+      </div>
+    </div>
+  </div>
+  <script>
+    const els = {
+      mode: document.getElementById('modeSel'),
+      lobby: document.getElementById('lobbyIn'),
+      match: document.getElementById('matchIn'),
+      cutline: document.getElementById('cutlineIn'),
+      limit: document.getElementById('limitIn'),
+      cycle: document.getElementById('cycleIn'),
+      accent: document.getElementById('accentIn'),
+      urlBox: document.getElementById('obsUrl'),
+      copyBtn: document.getElementById('copyBtn'),
+      openBtn: document.getElementById('openBtn'),
+      frame: document.getElementById('previewFrame')
+    };
+
+    function buildQuery(isPreview) {
+      const q = new URLSearchParams();
+      q.set('mode', els.mode.value);
+      const lobby = els.lobby.value.trim().toUpperCase();
+      if (lobby) q.set('lobby', lobby);
+      if (els.mode.value === 'lobby') q.set('match', els.match.value || '1');
+      if (Number(els.cutline.value) > 0) q.set('cutline', els.cutline.value);
+      if (Number(els.limit.value) !== 16) q.set('limit', els.limit.value);
+      if (els.mode.value === 'hud') q.set('cycle', els.cycle.value || '12');
+      const hex = els.accent.value.trim().replace(/^#/, '');
+      if (/^[0-9a-f]{6}$/i.test(hex)) q.set('accent', hex);
+      if (isPreview) q.set('bg', 'dark');
+      return '/overlay?' + q.toString();
+    }
+
+    function sync() {
+      const obsRel = buildQuery(false);
+      els.urlBox.textContent = location.origin + obsRel;
+      els.frame.src = buildQuery(true);
+    }
+
+    Object.values(els).forEach(el => {
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'SELECT')) {
+        el.addEventListener('change', sync);
+        if (el.tagName === 'INPUT') el.addEventListener('input', sync);
+      }
+    });
+
+    document.querySelectorAll('.swatch').forEach(sw => {
+      sw.addEventListener('click', () => {
+        document.querySelectorAll('.swatch').forEach(s => s.classList.remove('active'));
+        sw.classList.add('active');
+        els.accent.value = sw.dataset.color;
+        sync();
+      });
+    });
+
+    els.copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(els.urlBox.textContent);
+        els.copyBtn.textContent = 'Copied!';
+        setTimeout(() => { els.copyBtn.textContent = 'Copy OBS URL'; }, 1500);
+      } catch {
+        els.copyBtn.textContent = 'Select & Copy Above';
+      }
+    });
+
+    els.openBtn.addEventListener('click', () => {
+      window.open(buildQuery(true), '_blank');
+    });
+
+    sync();
+  </script>
+</body>
+</html>`;
+}
+
 /**
  * Register live stream / OBS overlay / SSE / public spectator routes on Express app.
  */
@@ -814,5 +1146,9 @@ export function registerBroadcastRoutes(app) {
 
   app.get('/casters', (_req, res) => {
     res.type('html').send(renderCastersHtml());
+  });
+
+  app.get('/studio', (_req, res) => {
+    res.type('html').send(renderStudioHtml());
   });
 }

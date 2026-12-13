@@ -8,7 +8,7 @@ Players verify their BGMI UID/IGN, form and lock rosters, view schedules and pri
 
 ## Key Features
 
-- **Live Stream & OBS Broadcast Overlays:** Built-in transparent OBS Browser Source overlays (`GET /overlay?mode=leaderboard|podium|fraggers|ticker|lobby`, supporting `&lobby=` and `&stageId=`), live public spectator portal (`GET /standings` with stage switcher tabs), **Caster Prep Sheet** (`GET /casters` with live match countdowns & check-in progress), real-time SSE push updates (`GET /api/stream`), sanitized `GET /api/live` JSON feed, and configurable **Watch Live Stream** buttons on Discord public boards.
+- **Live Stream & OBS Broadcast Suite:** Interactive **OBS Broadcast Studio Room** (`GET /studio` scene builder + live preview), transparent OBS Browser Source overlays (`GET /overlay?mode=hud|match_result|leaderboard|podium|fraggers|ticker|lobby`, supporting `&lobby=`, `&cutline=`, `&accent=`, and `&stageId=`), live public spectator portal (`GET /standings` with stage tabs), **Caster Prep Sheet** (`GET /casters` with live match countdowns & check-in progress), real-time SSE push updates (`GET /api/stream`), sanitized `GET /api/live` JSON feed, and configurable **Watch Live Stream** buttons on Discord public boards.
 - **WWCD (`🍗`) & Tie-Breaker Leaderboards:** Standings track Matches Played, WWCD (`rank = 1`), Placement Points, Kill Points, and official BGMI tie-breakers.
 - **Player Reminders, Auto Lobby Threads & No-Show Swap:** T-15 and T-5 alerts ping assigned `TEAM | <TAG>` roles; optional auto-created Discord lobby threads (`auto_threads`); **Ping Unchecked** and 2-step **Swap Team** for no-shows.
 - **Security & Two-Person Result Review:** `room_password` is encrypted at rest with AES-256-GCM; optional **2-Person Review** blocks self-publishing scores; optional scoreboard screenshot proof URL on uploads; 1-click **Auto-Stage Team** from Google Forms `Import Queue`.
@@ -180,7 +180,7 @@ Because `src/index.js` maintains a persistent **Discord Gateway WebSocket** conn
 │   │   ├── panels.js          # Components v2 Member/Staff panels, live refresh & guides
 │   │   └── brackets.js        # Stage/lobby brackets viewer, CSV exports & public boards
 │   ├── web/
-│   │   └── broadcast.js       # OBS overlays (/overlay), spectator portal (/standings), caster sheet (/casters), SSE & /api/live
+│   │   └── broadcast.js       # OBS overlays (/overlay), Studio (/studio), Spectator (/standings), Casters (/casters), SSE & /api/live
 │   └── handlers/
 │       └── staff-admin.js     # Bot Settings, Team Manager, Match/Result Overrides & Public Post
 ├── tests/
@@ -189,7 +189,7 @@ Because `src/index.js` maintains a persistent **Discord Gateway WebSocket** conn
 │   ├── WORKFLOW.md            # Detailed Mermaid workflow & ER diagrams
 │   ├── staff-guide.html       # Animated offline How-To Guide & CSV tester for staff
 │   └── workflow-visualizer.html  # Offline interactive HTML workflow explorer
-├── schema.sql                 # PostgreSQL 16 schema (13 tables)
+├── schema.sql                 # PostgreSQL 16 schema (16 tables)
 ├── apps-script.gs             # Optional Google Forms HMAC-SHA256 webhook script
 ├── Dockerfile                 # Node 20 Alpine production image
 ├── docker-compose.yml         # Postgres 16 + Bot services
