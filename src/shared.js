@@ -2,11 +2,18 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  ContainerBuilder,
   EmbedBuilder,
+  MediaGalleryBuilder,
+  MediaGalleryItemBuilder,
   MessageFlags,
   ModalBuilder,
   PermissionFlagsBits,
   PermissionsBitField,
+  SectionBuilder,
+  SeparatorBuilder,
+  SeparatorSpacingSize,
+  TextDisplayBuilder,
   TextInputBuilder,
   TextInputStyle
 } from 'discord.js';
@@ -139,23 +146,95 @@ export async function requireAdmin(interaction) {
   return true;
 }
 
-export async function replyEphemeral(interaction, payload) {
-  if (interaction.replied || interaction.deferred) {
-    const { ephemeral: _e, flags: _f, ...rest } = payload;
-    const normalized = interaction.isChatInputCommand?.()
-      ? rest
-      : {
-          content: rest.content ?? null,
-          embeds: rest.embeds ?? [],
-          components: rest.components ?? [],
-          files: rest.files ?? []
-        };
-    return interaction.editReply(normalized);
+export const section = (markdownText, button) =>
+  new SectionBuilder()
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(truncate(markdownText, 1200))
+    )
+    .setButtonAccessory(button);
+
+/**
+ * Convert any legacy { content, embeds, components } payload into a styled Components v2 Container.
+ */
+export function toV2Payload(payload = {}) {
+  const alreadyV2 = Boolean(payload.flags && (payload.flags & MessageFlags.IsComponentsV2));
+  if (alreadyV2) {
+    const out = {
+      components: payload.components || [],
+      files: payload.files ?? [],
+      flags: payload.flags
+    };
+    if (payload.allowedMentions) out.allowedMentions = payload.allowedMentions;
+    return out;
   }
-  const flags = payload.flags
-    ? payload.flags | MessageFlags.Ephemeral
-    : MessageFlags.Ephemeral;
-  return interaction.reply({ ...payload, flags });
+
+  const firstEmbed = payload.embeds?.[0]?.data || payload.embeds?.[0] || null;
+  const accentColor = firstEmbed?.color ?? 0x5865f2;
+  const container = new ContainerBuilder().setAccentColor(accentColor);
+
+  const textBlocks = [];
+  if (payload.content) textBlocks.push(String(payload.content));
+
+  for (const rawEmbed of payload.embeds || []) {
+    const e = rawEmbed?.data || rawEmbed;
+    if (!e) continue;
+    const lines = [];
+    if (e.title) lines.push(`## ${e.title}`);
+    if (e.description) lines.push(e.description);
+    for (const f of e.fields || []) {
+      lines.push(`**${f.name}**\n${f.value}`);
+    }
+    if (e.footer?.text) {
+      lines.push(`-# ${e.footer.text}`);
+    }
+    if (lines.length) textBlocks.push(lines.join('\n\n'));
+  }
+
+  const combinedText = textBlocks.join('\n\n').trim() || 'Ready.';
+  container.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(truncate(combinedText, 3500))
+  );
+
+  for (const rawEmbed of payload.embeds || []) {
+    const e = rawEmbed?.data || rawEmbed;
+    if (e?.image?.url) {
+      container.addMediaGalleryComponents(
+        new MediaGalleryBuilder().addItems(
+          new MediaGalleryItemBuilder().setURL(e.image.url)
+        )
+      );
+    }
+  }
+
+  const actionRows = payload.components || [];
+  if (actionRows.length) {
+    container.addSeparatorComponents(
+      new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small)
+    );
+    for (const actionRow of actionRows.slice(0, 5)) {
+      container.addActionRowComponents(actionRow);
+    }
+  }
+
+  const out = {
+    components: [container],
+    files: payload.files ?? [],
+    flags: MessageFlags.IsComponentsV2
+  };
+  if (payload.allowedMentions) out.allowedMentions = payload.allowedMentions;
+  return out;
+}
+
+export async function replyEphemeral(interaction, payload) {
+  const v2 = toV2Payload(payload);
+  if (interaction.replied || interaction.deferred) {
+    const { flags: _f, ...editData } = v2;
+    return interaction.editReply(editData);
+  }
+  return interaction.reply({
+    ...v2,
+    flags: v2.flags | MessageFlags.Ephemeral
+  });
 }
 
 export async function deferEphemeral(interaction) {
@@ -174,44 +253,24 @@ export async function deferInPlace(interaction) {
   }
 }
 
-/**
- * Ensure only the user who opened the Staff Control Center (/panel) can interact with it.
- */
-export async function requireStaffPanelOwner(interaction) {
-  if (!interaction.guildId || !interaction.message) return true;
-  const settings = await getGuildSettings(interaction.guildId);
-  if (interaction.message.id === settings.panelMemberMessageId) return true;
-
-  const msgOwner = interaction.message.interactionMetadata?.user?.id || '';
-  const isStaffPanelMsg = Boolean(
-    (settings.panelStaffMessageId && interaction.message.id === settings.panelStaffMessageId)
-    || msgOwner
-  );
-  if (!isStaffPanelMsg) return true;
-
-  const ownerId = settings.panelStaffOwnerId || msgOwner;
-  if (ownerId && interaction.user.id !== ownerId) {
-    await replyEphemeral(interaction, {
-      content: `🔒 Only <@${ownerId}> (who ran \`/panel\`) can edit this Control Center. An Admin can run \`/panel\` to open their own.`
-    });
-    return false;
-  }
-  return true;
-}
-
 export async function errorReply(interaction, error) {
   console.error(error);
   const message = error.userMessage || 'Something went wrong. Staff should check the bot logs.';
+  const errPayload = toV2Payload({
+    embeds: [embed('Action Blocked', `❌ ${message}`, 0xf23f43)]
+  });
 
   try {
-    const isPublicUpdate = interaction.deferred
-      && !interaction.ephemeral
-      && !interaction.isChatInputCommand?.()
-      && !interaction.message?.flags?.has?.(MessageFlags.Ephemeral);
-    if (isPublicUpdate) {
-      await interaction.followUp({ content: `❌ ${message}`, flags: MessageFlags.Ephemeral });
+    if (interaction.deferred || interaction.replied) {
+      await interaction.followUp({
+        ...errPayload,
+        flags: errPayload.flags | MessageFlags.Ephemeral
+      });
     } else {
-      await replyEphemeral(interaction, { content: `❌ ${message}` });
+      await interaction.reply({
+        ...errPayload,
+        flags: errPayload.flags | MessageFlags.Ephemeral
+      });
     }
   } catch {
     // Interaction may have expired.

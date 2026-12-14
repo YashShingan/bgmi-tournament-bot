@@ -159,16 +159,30 @@ export async function buildBracketsOverview(guildId, viewerDiscordId, options = 
     return `${marker}Round ${s.round_number}: **${s.name}** (${s.status}) — ${s.qualified_count} qualified, ${s.eliminated_count} eliminated`;
   });
 
-  const mainEmbed = embed(
-    `Brackets — ${tournament.name} (${selectedStage.name})`,
-    stageLines.join('\n'),
-    staffView ? 0xf0b232 : 0x5865f2
-  );
+  const container = new ContainerBuilder()
+    .setAccentColor(staffView ? 0xf0b232 : 0x5865f2)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `## Brackets — ${tournament.name} (${selectedStage.name})\n${truncate(stageLines.join('\n'), 1000)}`
+      )
+    );
 
-  mainEmbed.addFields({
-    name: `Lobbies & Teams — ${selectedStage.name}`,
-    value: formatLobbySummary(lobbies, settings.timezone, staffView, safePage, lobbyPageSize)
-  });
+  const files = [];
+  try {
+    const { buffer } = await renderBracketDiagramPng(guildId, { includeDraft: staffView });
+    files.push(new AttachmentBuilder(buffer, { name: 'bracket-diagram.png' }));
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems(
+        new MediaGalleryItemBuilder()
+          .setURL('attachment://bracket-diagram.png')
+          .setDescription(`${tournament.name} visual stage progression`)
+      )
+    );
+  } catch (error) {
+    console.error('Could not render bracket PNG:', error);
+  }
+
+  const sectionsText = [`**Lobbies & Teams — ${selectedStage.name}**\n${formatLobbySummary(lobbies, settings.timezone, staffView, safePage, lobbyPageSize)}`];
 
   if (quals.length) {
     const qualSlice = quals.slice(safePage * rowPageSize, (safePage + 1) * rowPageSize);
@@ -176,10 +190,7 @@ export async function buildBracketsOverview(guildId, viewerDiscordId, options = 
       const icon = qRow.status === 'QUALIFIED' ? '✅' : '❌';
       return `${icon} **#${qRow.position ?? '—'}** [${qRow.tag}] ${qRow.name} — ${qRow.cumulative_points} pts (${qRow.total_kills} kills)`;
     });
-    mainEmbed.addFields({
-      name: `Stage Qualification Outcome (${quals.length} teams)`,
-      value: truncate(qualLines.join('\n') || 'No entries on this page.', 1024)
-    });
+    sectionsText.push(`**Stage Qualification Outcome (${quals.length} teams)**\n${truncate(qualLines.join('\n') || 'No entries on this page.', 900)}`);
   } else if (standings.length) {
     const startIdx = safePage * rowPageSize;
     const standSlice = standings.slice(startIdx, startIdx + rowPageSize);
@@ -187,17 +198,11 @@ export async function buildBracketsOverview(guildId, viewerDiscordId, options = 
       const wwcd = r.wwcd ? ` • 🍗${r.wwcd}` : '';
       return `**${startIdx + i + 1}.** [${r.tag}] ${r.name} — **${r.cumulative_points} pts** (${r.total_kills} kills${wwcd})`;
     });
-    mainEmbed.addFields({
-      name: `Live Standings (${standings.length} eligible locked teams)`,
-      value: truncate(topLines.join('\n') || 'No entries on this page.', 1024)
-    });
+    sectionsText.push(`**Live Standings (${standings.length} eligible locked teams)**\n${truncate(topLines.join('\n') || 'No entries on this page.', 900)}`);
   } else {
-    mainEmbed.addFields({
-      name: 'Confirmed Teams',
-      value: lockedTeams.length
-        ? truncate(lockedTeams.slice(0, 20).map(t => `[${t.tag}] ${t.name}`).join(' • '), 1024)
-        : 'No finalized teams yet.'
-    });
+    sectionsText.push(
+      `**Confirmed Teams**\n${lockedTeams.length ? truncate(lockedTeams.slice(0, 20).map(t => `[${t.tag}] ${t.name}`).join(' • '), 800) : 'No finalized teams yet.'}`
+    );
   }
 
   if (viewerDiscordId && !staffView) {
@@ -216,18 +221,21 @@ export async function buildBracketsOverview(guildId, viewerDiscordId, options = 
         summaryParts.push(`Lobbies: ${myLobbies.slice(0, 4).join(' | ')}`);
       }
       if (summaryParts.length) {
-        mainEmbed.addFields({
-          name: `Your Team: [${myTeam.tag}] ${myTeam.name}`,
-          value: truncate(summaryParts.join('\n'), 1024)
-        });
+        sectionsText.push(`**Your Team: [${myTeam.tag}] ${myTeam.name}**\n${truncate(summaryParts.join('\n'), 500)}`);
       }
     }
   }
 
-  const components = [];
+  container
+    .addSeparatorComponents(s => s.setSpacing(SeparatorSpacingSize.Small))
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(truncate(sectionsText.join('\n\n'), 2500))
+    );
+
+  const actionRows = [];
 
   if (stages.length > 1) {
-    components.push(
+    actionRows.push(
       row(
         new StringSelectMenuBuilder()
           .setCustomId(`brackets:stage_select:${staffView ? 'staff' : 'member'}`)
@@ -247,7 +255,7 @@ export async function buildBracketsOverview(guildId, viewerDiscordId, options = 
 
   if (maxPages > 1) {
     const mode = staffView ? 'staff' : 'member';
-    components.push(
+    actionRows.push(
       row(
         btn(`brackets:page:${mode}:${selectedStage.id}:${safePage - 1}`, '← Prev Page', ButtonStyle.Secondary, safePage <= 0),
         btn(`brackets:page:${mode}:${selectedStage.id}:${safePage + 1}`, 'Next Page →', ButtonStyle.Secondary, safePage >= maxPages - 1)
@@ -256,7 +264,7 @@ export async function buildBracketsOverview(guildId, viewerDiscordId, options = 
   }
 
   if (staffView) {
-    components.push(
+    actionRows.push(
       row(
         btn(`brackets:post_public:${selectedStage.id}`, 'Post Public', ButtonStyle.Success),
         btn(`brackets:export_csv:${selectedStage.id}`, 'Export CSV', ButtonStyle.Primary),
@@ -267,18 +275,9 @@ export async function buildBracketsOverview(guildId, viewerDiscordId, options = 
     );
   }
 
-  const files = [];
-  try {
-    const { buffer } = await renderBracketDiagramPng(guildId, { includeDraft: staffView });
-    files.push(new AttachmentBuilder(buffer, { name: 'bracket-diagram.png' }));
-    mainEmbed.setImage('attachment://bracket-diagram.png');
-  } catch (error) {
-    console.error('Could not render bracket PNG:', error);
-  }
-
   const publicBase = String(process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
-  if (/^https?:\/\/\S+$/i.test(publicBase) && components.length < 5) {
-    components.push(
+  if (/^https?:\/\/\S+$/i.test(publicBase) && actionRows.length < 4) {
+    actionRows.push(
       row(
         new ButtonBuilder()
           .setLabel('Open Interactive Diagram')
@@ -288,7 +287,19 @@ export async function buildBracketsOverview(guildId, viewerDiscordId, options = 
     );
   }
 
-  return { embeds: [mainEmbed], components, files };
+  if (actionRows.length) {
+    container.addSeparatorComponents(s => s.setSpacing(SeparatorSpacingSize.Small));
+    for (const r of actionRows.slice(0, 4)) {
+      container.addActionRowComponents(r);
+    }
+  }
+
+  return {
+    components: [container],
+    files,
+    flags: MessageFlags.IsComponentsV2,
+    allowedMentions: { parse: [] }
+  };
 }
 
 /**

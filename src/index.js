@@ -2,14 +2,17 @@ import {
   AttachmentBuilder,
   ChannelType,
   Client,
+  ContainerBuilder,
   GatewayIntentBits,
   Events,
   ButtonStyle,
+  TextDisplayBuilder,
   TextInputStyle,
   StringSelectMenuBuilder,
   UserSelectMenuBuilder,
   PermissionFlagsBits,
-  MessageFlags
+  MessageFlags,
+  SeparatorBuilder
 } from 'discord.js';
 import express from 'express';
 import { createHmac, timingSafeEqual } from 'node:crypto';
@@ -21,6 +24,7 @@ import { encryptSecret, decryptSecret } from './crypto.js';
 import { getGuildSettings, upsertGuildSettings } from './settings.js';
 import { applySchemaMigrations } from './migrate.js';
 import { notifyBroadcastUpdate, registerBroadcastRoutes } from './web/broadcast.js';
+import { registerAdminRoutes, signAdminSessionToken } from './web/admin.js';
 import {
   userError,
   truncate,
@@ -30,10 +34,10 @@ import {
   formatWhen,
   formatNames,
   seededOrder,
+  isAdmin,
   isStaff,
   requireStaff,
   requireAdmin,
-  requireStaffPanelOwner,
   replyEphemeral,
   deferEphemeral,
   deferInPlace,
@@ -374,7 +378,7 @@ async function applyBulkVerification(interaction, userIds, approved) {
   });
 
   scheduleOutboxKick();
-  await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+  await refreshPanels(client, interaction.guildId);
   return processed;
 }
 
@@ -802,6 +806,12 @@ async function handleCommand(interaction) {
     return replyEphemeral(interaction, buildStaffGuidePayload(1));
   }
 
+  if (interaction.commandName === 'staff') {
+    if (!await requireStaff(interaction)) return;
+    await deferEphemeral(interaction);
+    return replyEphemeral(interaction, await buildStaffPanelPayload(interaction.guildId));
+  }
+
   if (interaction.commandName === 'status') {
     await deferEphemeral(interaction);
     const settings = await getGuildSettings(interaction.guildId);
@@ -941,25 +951,38 @@ async function handleCommand(interaction) {
     const chosenChannel = interaction.options.getChannel('channel');
     const targetChannel = chosenChannel?.isTextBased() ? chosenChannel : interaction.channel;
 
-    if (!typeChoice && !settings.staffChannelId && !chosenChannel) {
+    const hasDistinctStaffChannel = Boolean(settings.staffChannelId && settings.staffChannelId !== targetChannel.id);
+
+    if (!typeChoice && !chosenChannel) {
+      const postButtons = [
+        btn('panel:post:member', 'Post Member Hub Here', ButtonStyle.Primary),
+        btn('panel:post:staff', 'Post Staff Panel Here', ButtonStyle.Success)
+      ];
+      if (hasDistinctStaffChannel) {
+        postButtons.push(btn('panel:post:both', `Post Both (Staff → #staff)`, ButtonStyle.Secondary));
+      }
       return replyEphemeral(interaction, {
         embeds: [
           embed(
             'Choose Which Panel to Post Here',
-            'Staff Channel is not set yet, so posting both here would put Staff buttons in a player channel.\nPick one below (or use `/panel type:... channel:...` directly):'
+            hasDistinctStaffChannel
+              ? `Member & Staff panels are kept in separate channels.\nStaff Channel is set to <#${settings.staffChannelId}>.`
+              : 'Member & Staff panels are kept in separate channels. Configure a separate **Staff Channel** in **Bot Settings** or pick one below (or use `/panel type:... channel:...`):'
           )
         ],
-        components: [
-          row(
-            btn('panel:post:member', 'Post Member Panel Here', ButtonStyle.Primary),
-            btn('panel:post:staff', 'Post Staff Panel Here', ButtonStyle.Success),
-            btn('panel:post:both', 'Post Both Here', ButtonStyle.Secondary)
-          )
-        ]
+        components: [row(...postButtons)]
       });
     }
 
     const mode = typeChoice || 'both';
+    if (mode === 'both' && (!settings.staffChannelId || settings.staffChannelId === targetChannel.id)) {
+      throw userError(
+        settings.staffChannelId === targetChannel.id
+          ? 'Member Hub and Staff Control Center must be in separate channels. Pick a different channel or run `/panel type:member` and `/panel type:staff` separately.'
+          : 'Configure a separate **Staff Channel** in **Bot Settings** first before posting both panels at once, or run `/panel type:member` and `/panel type:staff` separately.'
+      );
+    }
+
     const patch = {};
 
     if (mode === 'member' || mode === 'both') {
@@ -970,13 +993,15 @@ async function handleCommand(interaction) {
 
     if (mode === 'staff' || mode === 'both') {
       const staffTarget = (mode === 'both' && !chosenChannel && settings.staffChannelId)
-        ? await client.channels.fetch(settings.staffChannelId).catch(() => targetChannel)
+        ? await client.channels.fetch(settings.staffChannelId).catch(() => null)
         : targetChannel;
-      const safeStaffChannel = staffTarget?.isTextBased() ? staffTarget : targetChannel;
-      const staffMsg = await safeStaffChannel.send(await buildStaffPanelPayload(interaction.guildId, interaction.user.id));
+      if (!staffTarget?.isTextBased()) {
+        throw userError('Configured Staff Channel is missing or unreadable. Re-select it in **Bot Settings**.');
+      }
+      const staffMsg = await staffTarget.send(await buildStaffPanelPayload(interaction.guildId));
       patch.panelStaffChannelId = staffMsg.channelId;
       patch.panelStaffMessageId = staffMsg.id;
-      patch.panelStaffOwnerId = interaction.user.id;
+      patch.panelStaffOwnerId = null;
     }
 
     await upsertGuildSettings(interaction.guildId, patch, interaction.user.id, false);
@@ -993,9 +1018,6 @@ async function handleCommand(interaction) {
 
 async function handleButton(interaction) {
   let id = interaction.customId;
-  if (id.startsWith('s:') || id.startsWith('staff:')) {
-    if (!await requireStaffPanelOwner(interaction)) return;
-  }
 
   if (id === 's:next_step') {
     if (!await requireStaff(interaction)) return;
@@ -1181,8 +1203,8 @@ async function handleButton(interaction) {
     'team:disband:',
     'team:disband_confirm:'
   ];
-  const isStaffInPlace = id.startsWith('s:') || id.startsWith('staff:');
-  if (isStaffInPlace || inPlacePlayerStaffButtons.some(p => id.startsWith(p))) {
+  const isEphemeralSource = Boolean(interaction.message?.flags?.has?.(MessageFlags.Ephemeral));
+  if (isEphemeralSource || inPlacePlayerStaffButtons.some(p => id.startsWith(p))) {
     await deferInPlace(interaction);
   } else {
     await deferEphemeral(interaction);
@@ -1366,6 +1388,40 @@ async function handleButton(interaction) {
   if (id === 's:home') {
     if (!await requireStaff(interaction)) return;
     return replyEphemeral(interaction, await buildStaffPanelPayload(interaction.guildId));
+  }
+
+  if (id === 's:web_admin') {
+    if (!await requireStaff(interaction)) return;
+    const base = (process.env.PUBLIC_URL || `http://localhost:${config.port || 3000}`).replace(/\/+$/, '');
+    const token = signAdminSessionToken({
+      guildId: interaction.guildId,
+      userId: interaction.user.id,
+      username: interaction.member?.displayName || interaction.user.username,
+      isAdmin: isAdmin(interaction)
+    });
+    const loginUrl = `${base}/admin/auth?token=${encodeURIComponent(token)}`;
+    const card = new ContainerBuilder()
+      .setAccentColor(0x5865f2)
+      .addTextDisplayComponents(
+        new TextDisplayBuilder().setContent(
+          `### 🌐 BGMI Web Staff Portal\n`
+          + `Signed session prepared for **${truncate(interaction.user.username, 32)}** (${isAdmin(interaction) ? 'Admin — Manage Server' : 'Staff / Mod'}).\n`
+          + `• **Valid for:** 12 hours (HttpOnly signed cookie)\n`
+          + `• **Portal URL:** \`${base}/admin\`\n`
+          + `Click **Open Web Admin Portal** below to manage verification queues, lobbies, room credentials, scores CSV upload, bracket advancement, and Discord settings in your browser.`
+        )
+      )
+      .addSeparatorComponents(new SeparatorBuilder())
+      .addActionRowComponents(
+        row(
+          btn(loginUrl, 'Open Web Admin Portal', ButtonStyle.Link),
+          btn('s:home', '← Hub', ButtonStyle.Secondary)
+        )
+      );
+    return replyEphemeral(interaction, {
+      flags: MessageFlags.IsComponentsV2,
+      components: [card]
+    });
   }
 
   if (id.startsWith('s:phase:')) {
@@ -2104,10 +2160,6 @@ async function handleStringSelect(interaction) {
   const id = interaction.customId;
   const value = interaction.values[0];
 
-  if (id.startsWith('staff:')) {
-    if (!await requireStaffPanelOwner(interaction)) return;
-  }
-
   if (await handleStaffAdminSelect(interaction, client)) return;
 
   /* Select menus that open modals MUST NOT defer first. */
@@ -2212,7 +2264,7 @@ async function handleStringSelect(interaction) {
     return replyEphemeral(interaction, await buildVerificationQueuePayload(interaction.guildId, 0));
   }
 
-  if (id.startsWith('staff:')) {
+  if (interaction.message?.flags?.has?.(MessageFlags.Ephemeral)) {
     await deferInPlace(interaction);
   } else {
     await deferEphemeral(interaction);
@@ -2459,7 +2511,7 @@ async function handleStringSelect(interaction) {
       );
     });
 
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
 
     return replyEphemeral(interaction, {
       content: `Marked form submission \`${regId}\` as **${nextStatus}**. Players must still verify and finalize their roster in Discord.`,
@@ -2551,7 +2603,7 @@ async function handleStringSelect(interaction) {
     if (settings.autoAnnounce && settings.publicChannelId) {
       await postPublicBoard(client, interaction.guildId, 'standings', published.match.stage_id).catch(() => {});
     }
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
     notifyBroadcastUpdate(interaction.guildId);
 
     const lines = published.rows.map(r =>
@@ -2777,11 +2829,7 @@ async function handleModal(interaction) {
     || id.startsWith('modal:upload_results:')
     || ['modal:create_tournament', 'modal:generate_plan', 'modal:publish_schedule', 'modal:advance_bracket'].includes(id);
 
-  if (isStaffModal) {
-    if (!await requireStaffPanelOwner(interaction)) return;
-  }
-
-  if (isStaffModal && interaction.isFromMessage?.()) {
+  if (interaction.isFromMessage?.() && interaction.message?.flags?.has?.(MessageFlags.Ephemeral)) {
     await deferInPlace(interaction);
   } else {
     await deferEphemeral(interaction);
@@ -3012,7 +3060,7 @@ async function handleModal(interaction) {
       return { tournamentId, stageId };
     });
 
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
     notifyBroadcastUpdate(interaction.guildId);
 
     return replyEphemeral(interaction, {
@@ -3190,7 +3238,7 @@ async function handleModal(interaction) {
       return { stage, eligibleCount: eligibleTeams.length, createdMatches };
     });
 
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
 
     const lines = plan.createdMatches.slice(0, 15).map(m =>
       `• M${m.matchNumber} Lobby ${m.lobbyName} — ${m.teamCount} teams — ${formatWhen(m.scheduledAt, settings.timezone)}`
@@ -3310,7 +3358,7 @@ async function handleModal(interaction) {
     if (settings.autoAnnounce && settings.publicChannelId) {
       await postPublicBoard(client, interaction.guildId, 'schedule', normalizedDayDate).catch(() => {});
     }
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
     notifyBroadcastUpdate(interaction.guildId);
 
     const lines = publishedMatches.slice(0, 15).map(m =>
@@ -3477,7 +3525,7 @@ async function handleModal(interaction) {
     if (settings.autoAnnounce && settings.publicChannelId) {
       await postPublicBoard(client, interaction.guildId, 'brackets', summary.previousStageId).catch(() => {});
     }
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
     notifyBroadcastUpdate(interaction.guildId);
 
     return replyEphemeral(interaction, {
@@ -3544,7 +3592,7 @@ async function handleModal(interaction) {
       return match;
     });
 
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
 
     return replyEphemeral(interaction, {
       content: `✅ Saved lobby credentials for **M${updatedMatch.match_number} • Lobby ${updatedMatch.lobby_name}** (Room ID \`${roomId}\`; password redacted from audit logs).`,
@@ -3639,7 +3687,7 @@ async function handleModal(interaction) {
       return { match, rows: parsedRows.sort((a, b) => a.rank - b.rank), proofUrl };
     });
 
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
 
     const lines = preview.rows.map(r =>
       `#${r.rank} [${r.tag}] — ${r.kills} kills (${r.placementPoints} + ${r.killPoints} = **${r.totalPoints} pts**)`
@@ -3689,6 +3737,7 @@ client.on(Events.InteractionCreate, async interaction => {
 const app = express();
 
 registerBroadcastRoutes(app);
+registerAdminRoutes(app, { client, refreshPanels, scheduleOutboxKick, postPublicBoard, notifyBroadcastUpdate });
 
 app.get('/health', async (_req, res) => {
   try {

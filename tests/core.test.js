@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
+import { MessageFlags } from 'discord.js';
 
 import {
   chunk,
@@ -21,6 +22,11 @@ import {
 import { buildBracketSvg, renderSvgToPng } from '../src/ui/bracket-diagram.js';
 import { buildPublicChampionBoard } from '../src/ui/brackets.js';
 import { notifyBroadcastUpdate, registerBroadcastRoutes } from '../src/web/broadcast.js';
+import {
+  registerAdminRoutes,
+  signAdminSessionToken,
+  verifyAdminSessionToken
+} from '../src/web/admin.js';
 import { getGuildSettings } from '../src/settings.js';
 import {
   RESTORE_TABLES,
@@ -103,13 +109,19 @@ test('isStaffWithSettings honors dynamic guild staffRoleId and ManageGuild', () 
   assert.equal(isStaffWithSettings(modInteraction, { staffRoleId: 'role_other' }), false);
 });
 
-test('Staff/Player guides and Champion Podium build valid Discord payloads', () => {
+test('Staff/Player guides and Champion Podium build valid Discord Components v2 payloads', () => {
   const page1 = buildStaffGuidePayload(1);
   const page5 = buildStaffGuidePayload(5);
-  assert.equal(page1.embeds.length, 1);
-  assert.equal(page1.components[0].components[0].data.disabled, true);
-  assert.equal(page5.components[0].components[1].data.disabled, true);
-  assert.equal(buildPlayerGuidePayload().embeds.length, 1);
+  assert.equal(Boolean(page1.flags & MessageFlags.IsComponentsV2), true);
+  assert.equal(page1.components.length, 1);
+  const p1Rows = page1.components[0].components.filter(c => c.data?.type === 1);
+  const p5Rows = page5.components[0].components.filter(c => c.data?.type === 1);
+  assert.equal(p1Rows[0].components[0].data.disabled, true);
+  assert.equal(p5Rows[0].components[1].data.disabled, true);
+
+  const playerGuide = buildPlayerGuidePayload();
+  assert.equal(Boolean(playerGuide.flags & MessageFlags.IsComponentsV2), true);
+  assert.equal(playerGuide.components.length, 1);
 
   const podium = buildPublicChampionBoard(
     { name: 'Winter Cup' },
@@ -119,6 +131,7 @@ test('Staff/Player guides and Champion Podium build valid Discord payloads', () 
       { tag: 'SOUL', name: 'Soul', cumulative_points: 58, placement_points: 28, total_kills: 30 }
     ]
   );
+  assert.equal(Boolean(podium.flags & MessageFlags.IsComponentsV2), true);
   assert.equal(podium.components.length, 1);
 });
 
@@ -287,4 +300,49 @@ test('buildBracketSvg and renderSvgToPng generate valid stage progression PNG bu
   });
   assert.equal(compactSvg.includes('width="762"'), true);
   assert.equal(compactSvg.includes('y="162"'), true);
+});
+
+test('Web Admin session tokens and /admin portal enforce auth and serve valid HTML/JS', async () => {
+  const token = signAdminSessionToken({ guildId: 'g1', userId: 'u1', username: 'Moderator', isAdmin: true });
+  const claims = verifyAdminSessionToken(token);
+  assert.equal(claims.userId, 'u1');
+  assert.equal(claims.isAdmin, true);
+  assert.equal(verifyAdminSessionToken(`${token}tampered`), null);
+
+  const expired = signAdminSessionToken({ guildId: 'g1', userId: 'u2', username: 'Late', isAdmin: false }, -1000);
+  assert.equal(verifyAdminSessionToken(expired), null);
+
+  const app = express();
+  registerAdminRoutes(app, {});
+  const server = await new Promise(resolve => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const { port } = server.address();
+    const unauth = await fetch(`http://127.0.0.1:${port}/admin`);
+    assert.equal(unauth.status, 401);
+
+    const apiUnauth = await fetch(`http://127.0.0.1:${port}/api/admin/overview`);
+    assert.equal(apiUnauth.status, 401);
+
+    const authRes = await fetch(`http://127.0.0.1:${port}/admin/auth?token=${encodeURIComponent(token)}`, {
+      redirect: 'manual'
+    });
+    assert.equal(authRes.status, 302);
+    const setCookie = authRes.headers.get('set-cookie') || '';
+    assert.equal(setCookie.includes('bgmi_admin='), true);
+    const cookieHeader = setCookie.split(';')[0];
+
+    const portalRes = await fetch(`http://127.0.0.1:${port}/admin`, {
+      headers: { Cookie: cookieHeader }
+    });
+    assert.equal(portalRes.status, 200);
+    const html = await portalRes.text();
+    const match = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(match, 'Missing inline script on /admin');
+    assert.doesNotThrow(() => new Function(match[1]), 'Invalid JS syntax in /admin');
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
 });

@@ -2,6 +2,7 @@ import {
   ButtonStyle,
   ChannelSelectMenuBuilder,
   ChannelType,
+  MessageFlags,
   RoleSelectMenuBuilder,
   StringSelectMenuBuilder,
   TextInputStyle
@@ -25,7 +26,6 @@ import {
   replyEphemeral,
   requireAdmin,
   requireStaff,
-  requireStaffPanelOwner,
   requireStage,
   requireTournament,
   row,
@@ -440,21 +440,6 @@ async function buildAdminMatchesPagePayload(guildId, page = 0) {
 export async function handleStaffAdminButton(interaction, client, customIdOverride = null) {
   const id = customIdOverride || interaction.customId;
 
-  const isPublicMemberHelp = id === 'm:guide';
-  if (!isPublicMemberHelp) {
-    const handledOrPrefixed = [
-      'settings:',
-      's:',
-      'panel:post:',
-      'brackets:',
-      'admin:',
-      'public:post:'
-    ];
-    if (handledOrPrefixed.some(p => id === p || id.startsWith(p))) {
-      if (!await requireStaffPanelOwner(interaction)) return true;
-    }
-  }
-
   /* Modals that must NOT defer first */
   if (id === 'settings:rules_modal') {
     if (!await requireAdmin(interaction)) return true;
@@ -628,7 +613,8 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
     'admin:match_delete_prompt:',
     'admin:match_delete_confirm:'
   ];
-  const shouldUpdateInPlace = id !== 'm:guide';
+  const isEphemeralMsg = Boolean(interaction.message?.flags?.has?.(MessageFlags.Ephemeral));
+  const shouldUpdateInPlace = isEphemeralMsg;
 
   if (shouldUpdateInPlace) {
     await deferInPlace(interaction);
@@ -660,6 +646,14 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
     const settings = await getGuildSettings(interaction.guildId);
     const patch = {};
 
+    if (mode === 'both' && (!settings.staffChannelId || settings.staffChannelId === interaction.channelId)) {
+      throw userError(
+        settings.staffChannelId === interaction.channelId
+          ? 'Staff Channel cannot be the same as the public tournament channel. Open **Bot Settings** to pick a separate `#staff` channel, or run `/panel type:staff` in `#staff`.'
+          : 'Configure a separate **Staff Channel** in **Bot Settings** first before posting both panels at once, or run `/panel type:member` here and `/panel type:staff` in `#staff`.'
+      );
+    }
+
     if (mode === 'member' || mode === 'both') {
       const mMsg = await interaction.channel.send(await buildMemberPanelPayload(interaction.guildId));
       patch.panelMemberChannelId = mMsg.channelId;
@@ -668,13 +662,15 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
 
     if (mode === 'staff' || mode === 'both') {
       const targetChannel = (mode === 'both' && settings.staffChannelId)
-        ? await client.channels.fetch(settings.staffChannelId).catch(() => interaction.channel)
+        ? await client.channels.fetch(settings.staffChannelId).catch(() => null)
         : interaction.channel;
-      const safeChannel = targetChannel?.isTextBased() ? targetChannel : interaction.channel;
-      const sMsg = await safeChannel.send(await buildStaffPanelPayload(interaction.guildId, interaction.user.id));
+      if (!targetChannel?.isTextBased()) {
+        throw userError('Configured Staff Channel is missing or unreadable. Re-select it in **Bot Settings**.');
+      }
+      const sMsg = await targetChannel.send(await buildStaffPanelPayload(interaction.guildId));
       patch.panelStaffChannelId = sMsg.channelId;
       patch.panelStaffMessageId = sMsg.id;
-      patch.panelStaffOwnerId = interaction.user.id;
+      patch.panelStaffOwnerId = null;
     }
 
     await upsertGuildSettings(interaction.guildId, patch, interaction.user.id, false);
@@ -697,7 +693,7 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
 
   if (id === 's:refresh') {
     if (!await requireStaff(interaction)) return true;
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
     await replyEphemeral(interaction, await buildStaffPanelPayload(interaction.guildId));
     return true;
   }
@@ -922,7 +918,7 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
         c
       );
     });
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
     await replyEphemeral(interaction, await buildAdminTeamPayload(teamId));
     return true;
   }
@@ -1058,7 +1054,7 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
       await interaction.guild.roles.delete(deletedTeam.role_id, 'Team disbanded by admin').catch(() => {});
     }
 
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
     await replyEphemeral(interaction, {
       content: `✅ Disbanded team **[${deletedTeam.tag}] ${deletedTeam.name}**.`,
       components: [row(btn('s:manage_teams', '← All Teams'), btn('s:home', '← Hub'))]
@@ -1209,7 +1205,7 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
       return match;
     });
 
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
     await replyEphemeral(interaction, {
       content: `✅ Deleted match **M${deleted.match_number} • Lobby ${deleted.lobby_name}**.`,
       components: [row(btn('s:edit_matches', '← Matches'), btn('s:home', '← Hub'))]
@@ -1278,13 +1274,6 @@ export async function handleStaffAdminButton(interaction, client, customIdOverri
  */
 export async function handleStaffAdminSelect(interaction, client) {
   const id = interaction.customId;
-  if (
-    id.startsWith('settings:')
-    || id.startsWith('admin:')
-    || id === 'brackets:stage_select:staff'
-  ) {
-    if (!await requireStaffPanelOwner(interaction)) return true;
-  }
 
   /* Admin string select opening modal directly (do NOT defer) */
   if (id === 'admin:amend_result_select') {
@@ -1327,7 +1316,11 @@ export async function handleStaffAdminSelect(interaction, client) {
     return false;
   }
 
-  await deferInPlace(interaction);
+  if (interaction.message?.flags?.has?.(MessageFlags.Ephemeral)) {
+    await deferInPlace(interaction);
+  } else {
+    await deferEphemeral(interaction);
+  }
 
   if (id.startsWith('brackets:stage_select:')) {
     const mode = id.slice('brackets:stage_select:'.length);
@@ -1347,7 +1340,7 @@ export async function handleStaffAdminSelect(interaction, client) {
     const channelId = interaction.values[0];
     const patch = target === 'staff' ? { staffChannelId: channelId } : { publicChannelId: channelId };
     await upsertGuildSettings(interaction.guildId, patch, interaction.user.id);
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
     await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
     return true;
   }
@@ -1472,7 +1465,7 @@ export async function handleStaffAdminSelect(interaction, client) {
       );
     });
 
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
     await replyEphemeral(interaction, await buildAdminTeamPayload(teamId));
     return true;
   }
@@ -1619,9 +1612,7 @@ export async function handleStaffAdminModal(interaction, client) {
     return false;
   }
 
-  if (!await requireStaffPanelOwner(interaction)) return true;
-
-  if (interaction.isFromMessage?.()) {
+  if (interaction.isFromMessage?.() && interaction.message?.flags?.has?.(MessageFlags.Ephemeral)) {
     await deferInPlace(interaction);
   } else {
     await deferEphemeral(interaction);
@@ -1648,7 +1639,7 @@ export async function handleStaffAdminModal(interaction, client) {
       { timezone, teamSize, maxSubs, teamsPerMatch, matchesPerDay, nicknamePolicy },
       interaction.user.id
     );
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
     await replyEphemeral(interaction, await buildSettingsPayload(interaction.guildId));
     return true;
   }
@@ -1752,7 +1743,7 @@ export async function handleStaffAdminModal(interaction, client) {
         await channel.send(buildPublicChampionBoard(finished.tournament, finished.finalStage, finished.finalStandings)).catch(() => {});
       }
     }
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
     notifyBroadcastUpdate(interaction.guildId);
 
     const championText = finished.finalStandings[0]
@@ -1831,7 +1822,7 @@ export async function handleStaffAdminModal(interaction, client) {
       return res.rows[0];
     });
 
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
     await replyEphemeral(interaction, {
       content: `✅ Updated <@${targetUserId}> (\`${updated.bgmi_uid}\` / \`${updated.ign}\`) to **${status}**.`,
       components: [row(btn('s:manage_teams', '← All Teams'), btn('s:home', '← Hub'))]
@@ -1948,7 +1939,7 @@ export async function handleStaffAdminModal(interaction, client) {
     if (settings.autoAnnounce && settings.publicChannelId) {
       await postPublicBoard(client, interaction.guildId, 'standings', amended.match.stage_id).catch(() => {});
     }
-    await refreshPanels(client, interaction.guildId, { skipStaffPanel: true });
+    await refreshPanels(client, interaction.guildId);
     notifyBroadcastUpdate(interaction.guildId);
 
     const lines = amended.rows.map(r =>

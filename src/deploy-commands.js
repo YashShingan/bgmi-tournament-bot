@@ -33,6 +33,11 @@ const commands = [
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
     .toJSON(),
   new SlashCommandBuilder()
+    .setName('staff')
+    .setDescription('Open your private 1-message Staff Control Center anywhere')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
+    .toJSON(),
+  new SlashCommandBuilder()
     .setName('status')
     .setDescription('Check your BGMI verification, team roster, and next match check-in status')
     .toJSON()
