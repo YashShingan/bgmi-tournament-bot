@@ -307,12 +307,13 @@ function renderAdminHtml() {
             '<label>Matches / Day</label><input id="pMatches" type="number" value="' + state.settings.matchesPerDay + '" />' +
             '<div style="display:flex;gap:8px;margin-top:12px;"><button type="button" class="primary" onclick="planLobbies()">Generate Draft Lobbies</button><button type="button" class="success" onclick="publishDay()">Publish Date</button></div>' +
           '</div>' +
-          '<div class="card"><h2>Room Credentials</h2>' +
-            '<label>Selected Match ID</label><input id="cMatch" placeholder="Click Set Room ID/Pass below" />' +
+          '<div class="card"><h2>Room Credentials (Single or Batch)</h2>' +
+            '<label>Batch Scope (ALL_UNSET | DAY:YYYY-MM-DD | LOBBY:A)</label><input id="bScope" value="DAY:' + today + '" />' +
+            '<label>Match ID (single match only)</label><input id="cMatch" placeholder="Click Set Room ID/Pass below" />' +
             '<label>Room ID</label><input id="cRoomId" />' +
             '<label>Room Password (Encrypted at rest)</label><input id="cPass" type="password" />' +
             '<label>Map / Notes</label><input id="cNotes" />' +
-            '<button type="button" class="primary" style="margin-top:12px;" onclick="saveCreds()">Save Credentials</button>' +
+            '<div style="display:flex;gap:8px;margin-top:12px;"><button type="button" class="primary" onclick="saveCreds()">Save Single Match</button><button type="button" class="success" onclick="saveBatchCreds()">Batch Apply Scope</button></div>' +
           '</div>' +
         '</div><div class="card"><h2>Stage Matches</h2>' +
           (state.matches.length ? '<table><thead><tr><th>Match</th><th>Status</th><th>Date</th><th>Room</th><th>Action</th></tr></thead><tbody>' + mRows + '</tbody></table>' : '<p style="color:#94a3b8;">No matches created in the active stage yet.</p>') +
@@ -323,6 +324,9 @@ function renderAdminHtml() {
       if (activeTab === 'scores') {
         const pubOpts = state.matches.filter(m => m.status === 'PUBLISHED').map(m =>
           '<option value="' + esc(m.id) + '">M' + m.match_number + ' · Lobby ' + esc(m.lobby_name) + ' (' + (m.prefill_tags || '') + ')</option>'
+        ).join('');
+        const teamOpts = state.teams.filter(t => t.roster_locked).map(t =>
+          '<option value="' + esc(t.id) + '">[' + esc(t.tag) + '] ' + esc(t.name) + '</option>'
         ).join('');
         el.innerHTML = '<div class="grid-2">' +
           '<div class="card"><h2>Upload &amp; Publish Match Results</h2>' +
@@ -338,6 +342,11 @@ function renderAdminHtml() {
             '<div><label>Matches / Day</label><input id="aMpd" type="number" value="' + state.settings.matchesPerDay + '" /></div></div>' +
             '<button type="button" class="danger" style="margin-top:12px;" ' + (isAdmin ? '' : 'disabled') + ' onclick="advanceBracket()">Advance Top N to Next Stage</button>' +
           '</div>' +
+        '</div><div class="card"><h2>Point Penalties / Bonus Adjustments</h2>' +
+          '<div class="grid-2"><div><label>Confirmed Team</label><select id="adjTeam">' + (teamOpts || '<option value="">No locked teams</option>') + '</select></div>' +
+          '<div><label>Points (+/-)</label><input id="adjPts" type="number" placeholder="-5" /></div></div>' +
+          '<label>Reason</label><input id="adjReason" placeholder="Late entry or fair-play deduction" />' +
+          '<button type="button" class="primary" style="margin-top:12px;" onclick="saveAdjustment()">Apply Score Adjustment</button>' +
         '</div>';
         prefillMatchCsv();
         return;
@@ -395,6 +404,17 @@ function renderAdminHtml() {
       roomId: document.getElementById('cRoomId').value,
       roomPassword: document.getElementById('cPass').value,
       notes: document.getElementById('cNotes').value
+    });
+    window.saveBatchCreds = () => apiPost('/api/admin/batch-credentials', {
+      scope: document.getElementById('bScope').value,
+      roomId: document.getElementById('cRoomId').value,
+      roomPassword: document.getElementById('cPass').value,
+      notes: document.getElementById('cNotes').value
+    });
+    window.saveAdjustment = () => apiPost('/api/admin/adjustments', {
+      teamId: document.getElementById('adjTeam').value,
+      points: Number(document.getElementById('adjPts').value),
+      reason: document.getElementById('adjReason').value
     });
     window.prefillMatchCsv = () => {
       const mId = document.getElementById('rMatch')?.value;
@@ -738,6 +758,90 @@ export function registerAdminRoutes(app, deps = {}) {
 
     await refreshPanels?.(client, guildId);
     return res.json({ ok: true, message: 'Lobby Room ID & encrypted password saved.' });
+  }));
+
+  app.post('/api/admin/batch-credentials', requireWebStaff(false), apiHandler(async (req, res) => {
+    const guildId = req.adminClaims.guildId || config.guildId;
+    const scopeRaw = String(req.body?.scope || '').trim().toUpperCase();
+    const roomId = String(req.body?.roomId || '').trim();
+    const roomPassword = String(req.body?.roomPassword || '').trim();
+    const notesRaw = String(req.body?.notes || '').trim();
+    if (!scopeRaw || !roomId || !roomPassword) {
+      throw userError('Scope, Room ID, and Room Password are required.');
+    }
+
+    const updatedCount = await tx(async c => {
+      const tRes = await c.query(`SELECT id FROM tournaments WHERE guild_id = $1 AND status = 'ACTIVE' ORDER BY created_at DESC LIMIT 1`, [guildId]);
+      const tr = tRes.rows[0];
+      if (!tr) throw userError('No active tournament.');
+      const sRes = await c.query(`SELECT id FROM stages WHERE tournament_id = $1 AND status = 'ACTIVE' ORDER BY round_number DESC LIMIT 1`, [tr.id]);
+      const st = sRes.rows[0];
+      if (!st) throw userError('No active stage.');
+
+      const params = [st.id, roomId, encryptSecret(roomPassword)];
+      let whereClause = '';
+      if (scopeRaw === 'ALL_UNSET') {
+        whereClause = `AND (room_id IS NULL OR room_password IS NULL)`;
+      } else if (scopeRaw.startsWith('DAY:')) {
+        const d = scopeRaw.slice(4).trim();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) throw userError('Day scope must be DAY:YYYY-MM-DD.');
+        params.push(d);
+        whereClause = `AND day_date = $${params.length}::date`;
+      } else if (scopeRaw.startsWith('LOBBY:')) {
+        const l = scopeRaw.slice(6).trim().toUpperCase();
+        if (!l || l.length > 8) throw userError('Lobby scope must be LOBBY:<letter>.');
+        params.push(l);
+        whereClause = `AND UPPER(lobby_name) = $${params.length}`;
+      } else {
+        throw userError('Scope must be ALL_UNSET, DAY:YYYY-MM-DD, or LOBBY:A.');
+      }
+
+      const noteSql = notesRaw ? (params.push(notesRaw), `, notes = $${params.length}`) : '';
+      const upd = await c.query(`UPDATE matches SET room_id = $2, room_password = $3${noteSql} WHERE stage_id = $1 ${whereClause} RETURNING id`, params);
+      if (!upd.rows.length) throw userError(`No matches matched "${scopeRaw}".`);
+      await audit({ guildId, actorId: req.adminClaims.userId, action: 'BATCH_LOBBY_CREDENTIALS_SET', entityType: 'stage', entityId: st.id, after: { scope: scopeRaw, roomId, count: upd.rows.length, via: 'web_admin' } }, c);
+      return upd.rows.length;
+    });
+
+    await refreshPanels?.(client, guildId);
+    return res.json({ ok: true, message: `Updated credentials for ${updatedCount} matches (${scopeRaw}).` });
+  }));
+
+  app.post('/api/admin/adjustments', requireWebStaff(false), apiHandler(async (req, res) => {
+    const guildId = req.adminClaims.guildId || config.guildId;
+    const settings = await getGuildSettings(guildId);
+    const { teamId, points, reason } = req.body || {};
+    const pts = Number.parseInt(points, 10);
+    if (!teamId || !Number.isFinite(pts) || pts === 0 || pts < -500 || pts > 500) {
+      throw userError('Select a team and provide non-zero points between -500 and 500.');
+    }
+    const cleanReason = String(reason || '').trim();
+    if (!cleanReason) throw userError('Provide a reason for the score adjustment.');
+
+    const saved = await tx(async c => {
+      const tRes = await c.query(`SELECT id FROM tournaments WHERE guild_id = $1 AND status = 'ACTIVE' ORDER BY created_at DESC LIMIT 1`, [guildId]);
+      const tr = tRes.rows[0];
+      if (!tr) throw userError('No active tournament.');
+      const sRes = await c.query(`SELECT id FROM stages WHERE tournament_id = $1 AND status = 'ACTIVE' ORDER BY round_number DESC LIMIT 1`, [tr.id]);
+      const st = sRes.rows[0];
+      if (!st) throw userError('No active stage.');
+      const teamRes = await c.query(`SELECT tag FROM teams WHERE id = $1 AND tournament_id = $2`, [teamId, tr.id]);
+      if (!teamRes.rows.length) throw userError('Team not found in active tournament.');
+
+      await c.query(
+        `INSERT INTO team_adjustments (id, stage_id, team_id, points, reason, created_by) VALUES ($1,$2,$3,$4,$5,$6)`,
+        [shortId('adj'), st.id, teamId, pts, cleanReason, req.adminClaims.userId]
+      );
+      await audit({ guildId, actorId: req.adminClaims.userId, action: 'TEAM_POINTS_ADJUSTED', entityType: 'team', entityId: teamId, reason: cleanReason, after: { points: pts, via: 'web_admin' } }, c);
+      return { tag: teamRes.rows[0].tag, stageId: st.id };
+    });
+
+    if (settings.autoAnnounce && settings.publicChannelId) {
+      await postPublicBoard?.(client, guildId, 'standings', saved.stageId).catch(() => {});
+    }
+    await refreshPanels?.(client, guildId);
+    notifyBroadcastUpdate?.(guildId);
+    return res.json({ ok: true, message: `Applied ${pts > 0 ? `+${pts}` : pts} pts to [${saved.tag}].` });
   }));
 
   app.post('/api/admin/results', requireWebStaff(false), apiHandler(async (req, res) => {

@@ -17,7 +17,7 @@ import {
   TextInputBuilder,
   TextInputStyle
 } from 'discord.js';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomInt } from 'node:crypto';
 import { DateTime } from 'luxon';
 
 import { config } from './config.js';
@@ -146,12 +146,93 @@ export async function requireAdmin(interaction) {
   return true;
 }
 
+export function generateJoinCode(length = 6) {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < length; i += 1) {
+    out += alphabet[randomInt(alphabet.length)];
+  }
+  return out;
+}
+
 export const section = (markdownText, button) =>
   new SectionBuilder()
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(truncate(markdownText, 1200))
     )
     .setButtonAccessory(button);
+
+/**
+ * Build a clean native Components v2 container response without legacy Embed conversion.
+ */
+export function cardPayload({
+  title,
+  subtitle = '',
+  accentColor = 0x5865f2,
+  blocks = [],
+  sections = [],
+  rows = [],
+  files = [],
+  allowedMentions = null
+}) {
+  const container = new ContainerBuilder().setAccentColor(accentColor);
+  const header = [title ? `## ${title}` : '', subtitle].filter(Boolean).join('\n');
+  if (header) {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(truncate(header, 1600)));
+  }
+
+  for (const block of blocks.filter(Boolean)) {
+    container
+      .addSeparatorComponents(s => s.setSpacing(SeparatorSpacingSize.Small))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent(truncate(block, 2400)));
+  }
+
+  if (sections.length) {
+    container.addSeparatorComponents(s => s.setSpacing(SeparatorSpacingSize.Small));
+    for (const sec of sections) {
+      container.addSectionComponents(sec);
+    }
+  }
+
+  if (rows.length) {
+    container.addSeparatorComponents(s => s.setSpacing(SeparatorSpacingSize.Small));
+    for (const r of rows.slice(0, 5)) {
+      container.addActionRowComponents(r);
+    }
+  }
+
+  const out = {
+    components: [container],
+    files,
+    flags: MessageFlags.IsComponentsV2
+  };
+  if (allowedMentions) out.allowedMentions = allowedMentions;
+  return out;
+}
+
+/**
+ * Short native Components v2 confirmation or alert card.
+ */
+export function noticePayload(title, message, accentColor = 0x23a55a, rows = []) {
+  return cardPayload({
+    title,
+    subtitle: message,
+    accentColor,
+    rows,
+    allowedMentions: { parse: [] }
+  });
+}
+
+/**
+ * Defer in-place when inside an existing ephemeral workspace, or open a new ephemeral reply otherwise.
+ */
+export async function deferSmart(interaction) {
+  if (interaction.message?.flags?.has?.(MessageFlags.Ephemeral)) {
+    await deferInPlace(interaction);
+  } else {
+    await deferEphemeral(interaction);
+  }
+}
 
 /**
  * Convert any legacy { content, embeds, components } payload into a styled Components v2 Container.
@@ -402,18 +483,26 @@ export async function getTeamForUser(tournamentId, discordUserId, clientOrPool =
 
 export async function standingsRows(stageId, tournamentId, clientOrPool = pool, roundNumber = 1) {
   const { rows } = await clientOrPool.query(
-    `SELECT
+    `WITH adj AS (
+       SELECT team_id, COALESCE(SUM(points), 0)::int AS adjustment_points
+       FROM team_adjustments
+       WHERE stage_id = $1
+       GROUP BY team_id
+     )
+     SELECT
        t.id,
        t.tag,
        t.name,
        COUNT(r.match_id)::int AS matches_played,
        COUNT(*) FILTER (WHERE r.rank = 1)::int AS wwcd,
-       COALESCE(SUM(r.total_points), 0)::int AS cumulative_points,
+       COALESCE(adj.adjustment_points, 0)::int AS adjustment_points,
+       (COALESCE(SUM(r.total_points), 0) + COALESCE(adj.adjustment_points, 0))::int AS cumulative_points,
        COALESCE(SUM(r.placement_points), 0)::int AS placement_points,
        COALESCE(SUM(r.kill_points), 0)::int AS kill_points,
        COALESCE(SUM(r.kills), 0)::int AS total_kills,
        MIN(r.rank) AS best_rank
      FROM teams t
+     LEFT JOIN adj ON adj.team_id = t.id
      LEFT JOIN match_teams mt ON mt.team_id = t.id
      LEFT JOIN matches m
        ON m.id = mt.match_id
@@ -435,7 +524,7 @@ export async function standingsRows(stageId, tournamentId, clientOrPool = pool, 
              AND q_in.status = 'QUALIFIED'
          )
        )
-     GROUP BY t.id, t.tag, t.name
+     GROUP BY t.id, t.tag, t.name, adj.adjustment_points
      ORDER BY
        cumulative_points DESC,
        wwcd DESC,

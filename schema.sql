@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS teams (
   locked_at TIMESTAMPTZ,
   locked_by TEXT,
   role_id TEXT,
+  join_code TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (tournament_id, tag),
   UNIQUE (tournament_id, name)
@@ -254,3 +255,17 @@ ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS auto_threads BOOLEAN NOT NUL
 ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS require_two_person_approval BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS panel_staff_owner_id TEXT;
 ALTER TABLE pending_registrations ADD COLUMN IF NOT EXISTS guild_id TEXT;
+ALTER TABLE teams ADD COLUMN IF NOT EXISTS join_code TEXT;
+
+CREATE TABLE IF NOT EXISTS team_adjustments (
+  id TEXT PRIMARY KEY,
+  stage_id TEXT NOT NULL REFERENCES stages(id) ON DELETE CASCADE,
+  team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  points INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS team_adjustments_stage_idx
+  ON team_adjustments (stage_id, team_id);

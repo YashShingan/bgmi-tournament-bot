@@ -196,7 +196,8 @@ export async function buildBracketsOverview(guildId, viewerDiscordId, options = 
     const standSlice = standings.slice(startIdx, startIdx + rowPageSize);
     const topLines = standSlice.map((r, i) => {
       const wwcd = r.wwcd ? ` • 🍗${r.wwcd}` : '';
-      return `**${startIdx + i + 1}.** [${r.tag}] ${r.name} — **${r.cumulative_points} pts** (${r.total_kills} kills${wwcd})`;
+      const adj = r.adjustment_points ? ` • adj ${r.adjustment_points > 0 ? `+${r.adjustment_points}` : r.adjustment_points}` : '';
+      return `**${startIdx + i + 1}.** [${r.tag}] ${r.name} — **${r.cumulative_points} pts** (${r.total_kills} kills${wwcd}${adj})`;
     });
     sectionsText.push(`**Live Standings (${standings.length} eligible locked teams)**\n${truncate(topLines.join('\n') || 'No entries on this page.', 900)}`);
   } else {
@@ -594,7 +595,7 @@ export async function buildStageCsvAttachments(guildId, stageId) {
     }
   }
 
-  const standingRows = ['rank,team_tag,team_name,matches_played,wwcd,total_points,placement_points,kill_points,total_kills,best_rank'];
+  const standingRows = ['rank,team_tag,team_name,matches_played,wwcd,total_points,placement_points,kill_points,adjustment_points,total_kills,best_rank'];
   standings.forEach((r, idx) => {
     standingRows.push([
       idx + 1,
@@ -605,6 +606,7 @@ export async function buildStageCsvAttachments(guildId, stageId) {
       r.cumulative_points,
       r.placement_points,
       r.kill_points || 0,
+      r.adjustment_points || 0,
       r.total_kills,
       r.best_rank ?? ''
     ].map(csvCell).join(','));

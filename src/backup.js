@@ -16,6 +16,7 @@ const TABLES = [
   'match_teams',
   'results',
   'qualifications',
+  'team_adjustments',
   'pending_registrations',
   'audit_log',
   'outbox_jobs',

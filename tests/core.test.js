@@ -4,14 +4,20 @@ import express from 'express';
 import { MessageFlags } from 'discord.js';
 
 import {
+  btn,
+  cardPayload,
   chunk,
   formatNames,
+  generateJoinCode,
   intField,
   isStaffWithSettings,
   lobbyLabelForIndex,
+  noticePayload,
   parseDateTime,
   parseResultCsv,
-  seededOrder
+  row,
+  seededOrder,
+  standingsRows
 } from '../src/shared.js';
 import { encryptSecret, decryptSecret } from '../src/crypto.js';
 import {
@@ -146,7 +152,7 @@ test('encryptSecret and decryptSecret protect room passwords with AES-256-GCM an
 });
 
 test('restore helpers validate identifiers, serialize JSONB arrays, and parse CLI args', () => {
-  assert.equal(RESTORE_TABLES.length, 16);
+  assert.equal(RESTORE_TABLES.length, 17);
   assert.equal(RESTORE_TABLES.indexOf('tournaments') < RESTORE_TABLES.indexOf('teams'), true);
   assert.equal(RESTORE_TABLES.indexOf('matches') < RESTORE_TABLES.indexOf('results'), true);
 
@@ -339,10 +345,40 @@ test('Web Admin session tokens and /admin portal enforce auth and serve valid HT
     });
     assert.equal(portalRes.status, 200);
     const html = await portalRes.text();
+    assert.equal(html.includes('saveBatchCreds'), true);
+    assert.equal(html.includes('saveAdjustment'), true);
     const match = html.match(/<script>([\s\S]*?)<\/script>/);
     assert.ok(match, 'Missing inline script on /admin');
     assert.doesNotThrow(() => new Function(match[1]), 'Invalid JS syntax in /admin');
   } finally {
     await new Promise(resolve => server.close(resolve));
   }
+});
+
+test('generateJoinCode, cardPayload, noticePayload, and standingsRows adjustments behave properly', async () => {
+  const code = generateJoinCode();
+  assert.match(code, /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/);
+
+  const card = cardPayload({
+    title: 'Test Card',
+    subtitle: 'Sub',
+    blocks: ['Body'],
+    rows: [row(btn('test:btn', 'Action'))]
+  });
+  assert.equal(Boolean(card.flags & MessageFlags.IsComponentsV2), true);
+  assert.equal(card.components.length, 1);
+
+  const notice = noticePayload('Saved', 'Done');
+  assert.equal(Boolean(notice.flags & MessageFlags.IsComponentsV2), true);
+
+  let capturedSql = '';
+  const mockDb = {
+    async query(sql) {
+      capturedSql = sql;
+      return { rows: [{ id: 't1', tag: 'NXG', adjustment_points: -5, cumulative_points: 15 }] };
+    }
+  };
+  const out = await standingsRows('stg1', 'trn1', mockDb, 1);
+  assert.match(capturedSql, /FROM team_adjustments/);
+  assert.equal(out[0].adjustment_points, -5);
 });
